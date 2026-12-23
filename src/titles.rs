@@ -228,16 +228,15 @@ fn event_line(
             );
         }
         TitleStyle::LowerThird => {
-            let (start_x, lower_y) = if layout.safe.is_some() {
-                (x, y)
+            let (start_x, lower_y, start_y) = if let Some(safe) = layout.safe {
+                (x, y, (y + 85.0).min(safe.bottom))
             } else {
-                ((width as f32 * 0.04).max(40.0), height as f32 * 0.84)
+                let ly = height as f32 * 0.84;
+                ((width as f32 * 0.04).max(40.0), ly, ly + 85.0)
             };
             let _ = write!(
                 tags,
-                "\\an4\\move({start_x:.0},{:.0},{start_x:.0},{:.0},0,480)\\fad({intro},{outro})",
-                lower_y + 85.0,
-                lower_y
+                "\\an4\\move({start_x:.0},{start_y:.0},{start_x:.0},{lower_y:.0},0,480)\\fad({intro},{outro})"
             );
         }
         TitleStyle::CreditRoll => {
@@ -285,58 +284,90 @@ fn motion_event_line(
     let size = layout.event_font_size;
     let distance_x = width as f32 * motion.distance.clamp(0.0, 0.5) as f32;
     let distance_y = height as f32 * motion.distance.clamp(0.0, 0.5) as f32;
-    let mut tags = format!("\\an5\\pos({x:.0},{y:.0})");
+    let align = if layout.safe.is_some() && title.style == TitleStyle::LowerThird {
+        "\\an4"
+    } else {
+        "\\an5"
+    };
+    // Per the ASS specification, `\pos` and `\move` are mutually exclusive and
+    // the first tag wins; Rise and Slide use `\move` (when `in_ms > 0`) and
+    // must omit `\pos`. Also in ASS, `\move(...,0,0)` and `\t(0,0,...)`
+    // animate across the entire line duration rather than 0 ms, so any preset
+    // with `in_ms == 0` renders statically at `\pos` with `\fad(0,{out_ms})`.
+    let use_move = in_ms > 0
+        && matches!(
+            motion.preset,
+            TitleMotionPreset::Rise | TitleMotionPreset::Slide
+        );
+    let mut tags = if use_move {
+        align.to_string()
+    } else {
+        format!("{align}\\pos({x:.0},{y:.0})")
+    };
     let mut text = layout.text.clone();
 
-    match motion.preset {
-        TitleMotionPreset::Fade => {
-            let _ = write!(tags, "\\fad({in_ms},{out_ms})");
-        }
-        TitleMotionPreset::Rise => {
-            let _ = write!(
-                tags,
-                "\\move({x:.0},{:.0},{x:.0},{y:.0},0,{in_ms})\\fad({in_ms},{out_ms})",
-                y + distance_y
-            );
-        }
-        TitleMotionPreset::Slide => {
-            let (start_x, start_y) = match motion.direction {
-                MotionDirection::Left => (x + distance_x, y),
-                MotionDirection::Right => (x - distance_x, y),
-                MotionDirection::Up => (x, y + distance_y),
-                MotionDirection::Down => (x, y - distance_y),
-            };
-            let _ = write!(
-                tags,
-                "\\move({start_x:.0},{start_y:.0},{x:.0},{y:.0},0,{in_ms})\\fad({in_ms},{out_ms})"
-            );
-        }
-        TitleMotionPreset::Pop => {
-            let settle = (in_ms * 55 / 100).max(1);
-            let _ = write!(
-                tags,
-                "\\fad(120,{out_ms})\\fscx38\\fscy38{}\\t({settle},{in_ms},\\fscx100\\fscy100)",
-                transform_tag(0, settle, motion.easing, "\\fscx106\\fscy106")
-            );
-        }
-        TitleMotionPreset::Blur => {
-            let _ = write!(
-                tags,
-                "\\blur18{}\\fad({in_ms},{out_ms})",
-                transform_tag(0, in_ms, motion.easing, "\\blur0")
-            );
-        }
-        TitleMotionPreset::Tracking => {
-            let _ = write!(
-                tags,
-                "\\fsp{:.0}\\fad({in_ms},{out_ms}){}",
-                size * 0.35,
-                transform_tag(0, in_ms, motion.easing, &format!("\\fsp{:.0}", size * 0.02))
-            );
-        }
-        TitleMotionPreset::Typewriter => {
-            let _ = write!(tags, "\\fad(0,{out_ms})");
-            text = typewriter_text(&layout.text, in_ms);
+    if in_ms == 0 {
+        let _ = write!(tags, "\\fad(0,{out_ms})");
+    } else {
+        match motion.preset {
+            TitleMotionPreset::Fade => {
+                let _ = write!(tags, "\\fad({in_ms},{out_ms})");
+            }
+            TitleMotionPreset::Rise => {
+                let _ = write!(
+                    tags,
+                    "\\move({x:.0},{:.0},{x:.0},{y:.0},0,{in_ms})\\fad({in_ms},{out_ms})",
+                    y + distance_y
+                );
+            }
+            TitleMotionPreset::Slide => {
+                let (start_x, start_y) = match motion.direction {
+                    MotionDirection::Left => (x + distance_x, y),
+                    MotionDirection::Right => (x - distance_x, y),
+                    MotionDirection::Up => (x, y + distance_y),
+                    MotionDirection::Down => (x, y - distance_y),
+                };
+                let _ = write!(
+                    tags,
+                    "\\move({start_x:.0},{start_y:.0},{x:.0},{y:.0},0,{in_ms})\\fad({in_ms},{out_ms})"
+                );
+            }
+            TitleMotionPreset::Pop => {
+                let fade_in = in_ms.min(120);
+                let settle = (in_ms * 55 / 100).clamp(1, in_ms);
+                if settle < in_ms {
+                    let _ = write!(
+                        tags,
+                        "\\fad({fade_in},{out_ms})\\fscx38\\fscy38{}\\t({settle},{in_ms},\\fscx100\\fscy100)",
+                        transform_tag(0, settle, motion.easing, "\\fscx106\\fscy106")
+                    );
+                } else {
+                    let _ = write!(
+                        tags,
+                        "\\fad({fade_in},{out_ms})\\fscx38\\fscy38{}",
+                        transform_tag(0, in_ms, motion.easing, "\\fscx100\\fscy100")
+                    );
+                }
+            }
+            TitleMotionPreset::Blur => {
+                let _ = write!(
+                    tags,
+                    "\\blur18{}\\fad({in_ms},{out_ms})",
+                    transform_tag(0, in_ms, motion.easing, "\\blur0")
+                );
+            }
+            TitleMotionPreset::Tracking => {
+                let _ = write!(
+                    tags,
+                    "\\fsp{:.0}\\fad({in_ms},{out_ms}){}",
+                    size * 0.35,
+                    transform_tag(0, in_ms, motion.easing, &format!("\\fsp{:.0}", size * 0.02))
+                );
+            }
+            TitleMotionPreset::Typewriter => {
+                let _ = write!(tags, "\\fad(0,{out_ms})");
+                text = typewriter_text(&layout.text, in_ms);
+            }
         }
     }
 
@@ -357,9 +388,10 @@ fn transform_tag(start: i64, end: i64, easing: MotionEasing, modifiers: &str) ->
 /// sequences (line breaks and style overrides) intact.
 fn typewriter_text(text: &str, duration_ms: i64) -> String {
     let visible = visible_character_count(text).max(1) as i64;
-    let step = (duration_ms / visible).max(8);
+    let total_ms = duration_ms.max(1);
     let mut result = String::new();
     let mut visible_index = 0i64;
+    let mut target_alpha = "&H00&";
     let mut chars = text.chars().peekable();
     while let Some(character) = chars.next() {
         if character == '\\' {
@@ -370,21 +402,27 @@ fn typewriter_text(text: &str, duration_ms: i64) -> String {
             continue;
         }
         if character == '{' {
-            result.push(character);
+            let mut block = String::from("{");
             for next in chars.by_ref() {
-                result.push(next);
+                block.push(next);
                 if next == '}' {
                     break;
                 }
             }
+            if block.contains("\\alpha&H20&") {
+                target_alpha = "&H20&";
+            }
+            result.push_str(&block);
             continue;
         }
         if character == '}' {
             result.push(character);
             continue;
         }
-        let start = visible_index * step;
-        let end = (start + step).min(duration_ms.max(step));
+        let start = (visible_index * total_ms) / visible;
+        let end = (((visible_index + 1) * total_ms) / visible)
+            .max(start)
+            .min(total_ms);
         if character.is_whitespace() {
             result.push(character);
             visible_index += 1;
@@ -392,7 +430,7 @@ fn typewriter_text(text: &str, duration_ms: i64) -> String {
         }
         let _ = write!(
             result,
-            "{{\\alpha&HFF&\\t({start},{end},\\alpha&H00&)}}{character}"
+            "{{\\alpha&HFF&\\t({start},{end},\\alpha{target_alpha})}}{character}"
         );
         visible_index += 1;
     }
@@ -428,10 +466,20 @@ fn layout_title(title: &Title, width: u32, height: u32) -> TitleLayout {
     let scale = font_scale(width, height);
     let base_size = (title.size.max(8.0) * scale).round().max(8.0);
     if width >= height {
+        let custom_tracking = title
+            .motion
+            .as_ref()
+            .map(|motion| motion.preset == TitleMotionPreset::Tracking)
+            .unwrap_or(false);
+        let reset_spacing = title.style == TitleStyle::Tracking || custom_tracking;
         return TitleLayout {
             style_font_size: base_size,
             event_font_size: (title.size.max(8.0) * scale).max(8.0),
-            text: title_text(title, (title.size.max(8.0) * scale).max(8.0) * 0.52, false),
+            text: title_text(
+                title,
+                (title.size.max(8.0) * scale).max(8.0) * 0.52,
+                reset_spacing,
+            ),
             max_line_width: 0.0,
             block_height: 0.0,
             motion_scale: 1.0,
@@ -690,7 +738,7 @@ fn clamp_center(value: f32, min: f32, max: f32, half: f32) -> f32 {
 /// `None` means the font is available or fontconfig is unavailable.
 pub fn font_fallback_warning(font: &str) -> Option<String> {
     let font = font.trim();
-    if font.is_empty() {
+    if font.is_empty() || is_generic_font_alias(font) {
         return None;
     }
     static CACHE: OnceLock<Mutex<HashMap<String, Option<bool>>>> = OnceLock::new();
@@ -701,6 +749,9 @@ pub fn font_fallback_warning(font: &str) -> Option<String> {
         None => {
             let value = font_matches(font);
             if let Ok(mut cache) = cache.lock() {
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
                 cache.insert(font.to_string(), value);
             }
             value
@@ -714,9 +765,24 @@ pub fn font_fallback_warning(font: &str) -> Option<String> {
     }
 }
 
+fn is_generic_font_alias(font: &str) -> bool {
+    matches!(
+        font.to_ascii_lowercase().as_str(),
+        "sans"
+            | "sans-serif"
+            | "serif"
+            | "monospace"
+            | "mono"
+            | "system-ui"
+            | "ui-sans-serif"
+            | "ui-serif"
+            | "ui-monospace"
+    )
+}
+
 fn font_matches(font: &str) -> Option<bool> {
     let output = Command::new("fc-match")
-        .args(["-f", "%{family}"])
+        .args(["-f", "%{family}", "--"])
         .arg(font)
         .output()
         .ok()?;
@@ -749,9 +815,14 @@ fn alpha_for(opacity: f32) -> u8 {
 
 fn ass_color(hex: &str, alpha: u8) -> String {
     let clean = hex.trim().trim_start_matches('#');
-    let parsed = u32::from_str_radix(clean, 16).ok();
+    let rgb_hex = if clean.len() >= 6 && clean.is_char_boundary(6) {
+        &clean[..6]
+    } else {
+        clean
+    };
+    let parsed = u32::from_str_radix(rgb_hex, 16).ok();
     let (r, g, b) = match parsed {
-        Some(value) if clean.len() >= 6 => (
+        Some(value) if rgb_hex.len() == 6 => (
             ((value >> 16) & 0xff) as u8,
             ((value >> 8) & 0xff) as u8,
             (value & 0xff) as u8,
@@ -771,11 +842,27 @@ fn fmt_time(seconds: f64) -> String {
     format!("{hours}:{minutes:02}:{secs:02}.{centis:02}")
 }
 
+/// Escapes a filesystem path for an unquoted FFmpeg filtergraph option value
+/// (such as `ass=filename=...` or `drawtext=fontfile=...`) across both levels
+/// of FFmpeg's `av_get_token` parser: first filter-option specials (`\`, `'`,
+/// `:`), then filtergraph-level specials (`\`, `'`, `,`, `;`, `[`, `]`).
 pub fn escape_filter_path(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .replace(':', "\\:")
-        .replace('\'', "\\'")
+    let raw = path.to_string_lossy();
+    let mut level2 = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '\'' | ':') {
+            level2.push('\\');
+        }
+        level2.push(ch);
+    }
+    let mut level1 = String::with_capacity(level2.len());
+    for ch in level2.chars() {
+        if matches!(ch, '\\' | '\'' | ',' | ';' | '[' | ']') {
+            level1.push('\\');
+        }
+        level1.push(ch);
+    }
+    level1
 }
 
 #[cfg(test)]
@@ -932,5 +1019,116 @@ mod tests {
             font_fallback_warning("Splice Missing Font 12345").is_some(),
             "an unavailable family should be reported to the editor"
         );
+    }
+
+    #[test]
+    fn custom_rise_and_slide_omit_pos_so_libass_executes_move() {
+        let mut project = Project::new("Move");
+        for preset in [TitleMotionPreset::Rise, TitleMotionPreset::Slide] {
+            let mut title = Title::opening("Hello");
+            title.motion = Some(TitleMotion {
+                preset,
+                ..TitleMotion::default()
+            });
+            let id = project.add_title(title, 0.0, 2.0);
+            let clip = project.clip_by_id(&id).unwrap().1;
+            let t = clip.title.as_ref().unwrap();
+            let layout = layout_title(t, 1920, 1080);
+            let event = event_line(0, clip, t, &layout, 1920, 1080);
+            assert!(event.contains("\\move("), "{preset:?}: {event}");
+            assert!(
+                !event.contains("\\pos("),
+                "{preset:?} must not emit \\pos alongside \\move: {event}"
+            );
+        }
+    }
+
+    #[test]
+    fn portrait_lower_third_with_custom_motion_uses_left_alignment() {
+        let mut project = Project::new_shorts("Short");
+        let mut title = Title::opening("Lower");
+        title.style = TitleStyle::LowerThird;
+        title.motion = Some(TitleMotion {
+            preset: TitleMotionPreset::Fade,
+            ..TitleMotion::default()
+        });
+        let id = project.add_title(title, 0.0, 2.0);
+        let clip = project.clip_by_id(&id).unwrap().1;
+        let t = clip.title.as_ref().unwrap();
+        let layout = layout_title(t, 1080, 1920);
+        let event = event_line(0, clip, t, &layout, 1080, 1920);
+        assert!(
+            event.contains("\\an4"),
+            "portrait lower third must stay left-aligned (\\an4): {event}"
+        );
+    }
+
+    #[test]
+    fn typewriter_short_duration_never_inverts_transform_times() {
+        let long_text = "A".repeat(80);
+        let result = typewriter_text(&long_text, 200);
+        for part in result.split("\\t(").skip(1) {
+            let times = part.split(')').next().unwrap();
+            let nums: Vec<i64> = times
+                .split(',')
+                .take(2)
+                .map(|s| s.parse::<i64>().unwrap())
+                .collect();
+            assert!(
+                nums[0] <= nums[1],
+                "inverted typewriter transform \\t({},{}): {result}",
+                nums[0],
+                nums[1]
+            );
+        }
+    }
+
+    #[test]
+    fn ass_color_handles_eight_digit_hex_without_shifting_channels() {
+        assert_eq!(ass_color("#FF0000FF", 0), "&H000000FF");
+        assert_eq!(ass_color("#112233", 0), "&H00332211");
+    }
+
+    #[test]
+    fn generic_font_aliases_do_not_trigger_fallback_warning() {
+        assert!(font_fallback_warning("sans-serif").is_none());
+        assert!(font_fallback_warning("Sans").is_none());
+        assert!(font_fallback_warning("Monospace").is_none());
+    }
+
+    #[test]
+    fn zero_in_duration_presets_avoid_inverted_or_full_line_ass_transforms() {
+        let mut project = Project::new("ZeroIn");
+        for preset in [
+            TitleMotionPreset::Fade,
+            TitleMotionPreset::Rise,
+            TitleMotionPreset::Slide,
+            TitleMotionPreset::Pop,
+            TitleMotionPreset::Blur,
+            TitleMotionPreset::Tracking,
+            TitleMotionPreset::Typewriter,
+        ] {
+            let mut title = Title::opening("Hello");
+            title.motion = Some(TitleMotion {
+                preset,
+                in_duration: 0.0,
+                out_duration: 0.3,
+                ..TitleMotion::default()
+            });
+            let id = project.add_title(title, 0.0, 2.0);
+            let clip = project.clip_by_id(&id).unwrap().1;
+            let t = clip.title.as_ref().unwrap();
+            let layout = layout_title(t, 1920, 1080);
+            let event = event_line(0, clip, t, &layout, 1920, 1080);
+
+            assert!(
+                event.contains("\\fad(0,300)"),
+                "{preset:?} with zero in_duration must fade in 0ms: {event}"
+            );
+            assert!(
+                !event.contains("\\t(") && !event.contains("\\move("),
+                "{preset:?} with zero in_duration must not emit \\t(0,0) or \\move(0,0): {event}"
+            );
+        }
     }
 }

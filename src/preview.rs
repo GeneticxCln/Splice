@@ -147,6 +147,7 @@ pub struct Preview {
     generation: u64,
     rendering: bool,
     render_rx: Option<Receiver<RenderMessage>>,
+    render_handle: Option<std::thread::JoinHandle<()>>,
     render_control: RenderControl,
     dirty_since: Option<Instant>,
     last_render_started: Option<Instant>,
@@ -156,6 +157,7 @@ pub struct Preview {
     frame_generation: u64,
     desired_frame: Option<f64>,
     loaded_frame: Option<f64>,
+    failed_frame: Option<f64>,
     pub frame_size: (u32, u32),
     pub error: Option<String>,
     pub frame_error: Option<String>,
@@ -190,6 +192,7 @@ impl Preview {
             generation: 0,
             rendering: false,
             render_rx: None,
+            render_handle: None,
             render_control: RenderControl::new(),
             dirty_since: None,
             last_render_started: None,
@@ -198,6 +201,7 @@ impl Preview {
             frame_generation: 0,
             desired_frame: None,
             loaded_frame: None,
+            failed_frame: None,
             frame_size: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             error: None,
             frame_error: None,
@@ -270,6 +274,7 @@ impl Preview {
                 self.stop_playback();
             }
             self.desired_frame = Some(time);
+            self.failed_frame = None;
         }
     }
 
@@ -403,9 +408,15 @@ impl Preview {
             self.stop_playback();
             self.playhead = 0.0;
             self.texture = None;
+            self.failed_frame = None;
             return;
         }
         self.timeline_total = timeline_duration;
+        if self.playhead > timeline_duration {
+            self.playhead = timeline_duration;
+            self.desired_frame = Some(self.playhead);
+            self.failed_frame = None;
+        }
 
         // A long timeline previews one slice at a time; render the next slice
         // as soon as the playhead leaves the current one.
@@ -429,6 +440,8 @@ impl Preview {
                 if let Some(tools) = tools {
                     self.start_render(project.clone(), project_dir.to_path_buf(), tools.clone());
                 }
+            } else if !self.rendering {
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
 
@@ -465,20 +478,20 @@ impl Preview {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
-        } else if let Some(texture) = &self.texture {
-            let texture_id = texture.id();
-            if let Some(desired) = self.desired_frame {
-                if self
-                    .loaded_frame
-                    .map(|loaded| (loaded - desired).abs() > 0.002)
-                    .unwrap_or(true)
-                    && self.frame_rx.is_none()
-                    && self.has_frame_for(desired)
-                {
-                    self.start_frame_load(desired);
-                }
-            }
-            let _ = texture_id;
+        } else if self.texture.is_some()
+            && let Some(desired) = self.desired_frame
+            && self
+                .loaded_frame
+                .map(|loaded| (loaded - desired).abs() > 0.002)
+                .unwrap_or(true)
+            && !self
+                .failed_frame
+                .map(|failed| (failed - desired).abs() < 0.002)
+                .unwrap_or(false)
+            && self.frame_rx.is_none()
+            && self.has_frame_for(desired)
+        {
+            self.start_frame_load(desired);
         }
 
         if self.proxy.is_some()
@@ -487,7 +500,17 @@ impl Preview {
             && self.frame_rx.is_none()
             && self.has_frame_for(self.playhead)
         {
-            self.start_frame_load(self.playhead.min(timeline_duration - 0.02).max(0.0));
+            let target = self.playhead.min(timeline_duration - 0.02).max(0.0);
+            let already_failed = self
+                .failed_frame
+                .map(|failed| (failed - target).abs() < 0.002)
+                .unwrap_or(false);
+            if !already_failed {
+                self.start_frame_load(target);
+            }
+        }
+        if self.frame_rx.is_some() || self.rendering {
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 
@@ -527,7 +550,7 @@ impl Preview {
             }
             None => project,
         };
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let options = RenderOptions {
                 width,
                 height,
@@ -558,6 +581,7 @@ impl Preview {
             };
             let _ = tx.send(message);
         });
+        self.render_handle = Some(handle);
     }
 
     fn poll_render(&mut self, _ctx: &egui::Context) {
@@ -580,10 +604,10 @@ impl Preview {
                     let _ = std::fs::remove_file(path);
                     return;
                 }
-                if let Some(old) = self.proxy.replace(path.clone()) {
-                    if old != path {
-                        let _ = std::fs::remove_file(old);
-                    }
+                if let Some(old) = self.proxy.replace(path.clone())
+                    && old != path
+                {
+                    let _ = std::fs::remove_file(old);
                 }
                 self.proxy_duration = duration;
                 self.proxy_offset = offset;
@@ -591,6 +615,7 @@ impl Preview {
                 self.frame_size = (width, height);
                 self.texture = None;
                 self.loaded_frame = None;
+                self.failed_frame = None;
                 let last_frame = offset + duration.max(0.01) - 0.01;
                 self.desired_frame = Some(self.playhead.min(last_frame));
                 self.frame_rx = None;
@@ -606,6 +631,9 @@ impl Preview {
             Ok(RenderMessage::Cancelled) => {
                 self.render_rx = None;
                 self.rendering = false;
+                if let Some(handle) = self.render_handle.take() {
+                    let _ = handle.join();
+                }
             }
             Ok(RenderMessage::Failed { generation, error }) => {
                 self.render_rx = None;
@@ -709,6 +737,7 @@ impl Preview {
                 }
                 if let Some(error) = message.error {
                     self.frame_error = Some(error);
+                    self.failed_frame = Some(message.time);
                     return;
                 }
                 let image = ColorImage::from_rgba_unmultiplied(
@@ -721,6 +750,7 @@ impl Preview {
                     TextureOptions::LINEAR,
                 ));
                 self.loaded_frame = Some(message.time);
+                self.failed_frame = None;
                 self.frame_error = None;
             }
             Err(crossbeam_channel::TryRecvError::Empty) => {}
@@ -735,20 +765,20 @@ impl Preview {
             let shared = self.playback_shared.lock().expect("playback shared");
             (shared.frame.clone(), shared.sequence)
         };
-        if let Some(pixels) = frame {
-            if sequence != self.last_sequence {
-                self.last_sequence = sequence;
-                let image = ColorImage::from_rgba_unmultiplied(
-                    [self.frame_size.0 as usize, self.frame_size.1 as usize],
-                    &pixels,
-                );
-                self.texture = Some(ctx.load_texture(
-                    format!("preview-play-{sequence}"),
-                    image,
-                    TextureOptions::LINEAR,
-                ));
-                self.loaded_frame = Some(self.playhead);
-            }
+        if let Some(pixels) = frame
+            && sequence != self.last_sequence
+        {
+            self.last_sequence = sequence;
+            let image = ColorImage::from_rgba_unmultiplied(
+                [self.frame_size.0 as usize, self.frame_size.1 as usize],
+                &pixels,
+            );
+            self.texture = Some(ctx.load_texture(
+                format!("preview-play-{sequence}"),
+                image,
+                TextureOptions::LINEAR,
+            ));
+            self.loaded_frame = Some(self.playhead);
         }
     }
 
@@ -762,16 +792,20 @@ impl Preview {
     pub fn finish_render_hint(&self) -> bool {
         self.rendering
             || self.proxy.is_none()
-            || (self.texture.is_none() && self.frame_rx.is_some())
+            || self.dirty_since.is_some()
+            || self.frame_rx.is_some()
     }
 }
 
 impl Drop for Preview {
     fn drop(&mut self) {
-        // Stop any in-flight proxy render so ffmpeg is not left writing into
-        // the scratch directory that is about to be deleted.
+        // Stop and join any in-flight proxy render before `temp_dir` drops so
+        // ffmpeg is never left racing directory cleanup.
         self.render_control.cancel();
         self.stop_playback();
+        if let Some(handle) = self.render_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -842,6 +876,50 @@ mod tests {
         assert_eq!(preview_dimensions(1920, 1080), (960, 540));
         assert_eq!(preview_dimensions(1080, 1920), (540, 960));
         assert_eq!(preview_dimensions(854, 480), (960, 540));
+    }
+
+    #[test]
+    fn finish_render_hint_covers_debounce_and_in_flight_frame_loads() {
+        let mut preview = Preview::new().expect("preview");
+        preview.proxy = Some(PathBuf::from("/tmp/fake.mp4"));
+        preview.dirty_since = Some(Instant::now());
+        assert!(
+            preview.finish_render_hint(),
+            "pending debounce must request repaints"
+        );
+        preview.dirty_since = None;
+        let (_tx, rx) = bounded(1);
+        preview.frame_rx = Some(rx);
+        assert!(
+            preview.finish_render_hint(),
+            "in-flight frame load must request repaints even with an existing texture"
+        );
+    }
+
+    #[test]
+    fn failed_frame_is_not_retried_when_texture_is_already_loaded() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "existing-preview",
+            ColorImage::new([2, 2], vec![egui::Color32::BLACK; 4]),
+            TextureOptions::LINEAR,
+        );
+        let mut preview = Preview::new().expect("preview");
+        preview.proxy = Some(PathBuf::from("/nonexistent/proxy.mp4"));
+        preview.proxy_duration = 10.0;
+        preview.timeline_total = 10.0;
+        preview.texture = Some(texture);
+        preview.loaded_frame = Some(0.0);
+        preview.playhead = 5.0;
+        preview.desired_frame = Some(5.0);
+        preview.failed_frame = Some(5.0);
+
+        let project = Project::new("Retry test");
+        preview.tick(&ctx, &project, Path::new("."), None, 10.0);
+        assert!(
+            preview.frame_rx.is_none(),
+            "tick must not restart frame decode for a timestamp that already failed"
+        );
     }
 
     /// Hardware gate for the Play button path: the preview must open the real

@@ -23,9 +23,14 @@ pub fn choose_window(playhead: f64, total: f64) -> Option<(f64, f64)> {
     if !total.is_finite() || total <= FULL_RENDER_LIMIT {
         return None;
     }
+    let playhead = if playhead.is_finite() {
+        playhead.clamp(0.0, total)
+    } else {
+        0.0
+    };
     let mut start = (playhead - WINDOW_LEAD_IN).floor().max(0.0);
-    if start + WINDOW_LENGTH > total {
-        start = (total - WINDOW_LENGTH).floor().max(0.0);
+    if start + WINDOW_LENGTH >= total {
+        start = (total - WINDOW_LENGTH).max(0.0);
     }
     Some((start, (start + WINDOW_LENGTH).min(total)))
 }
@@ -34,9 +39,15 @@ pub fn choose_window(playhead: f64, total: f64) -> Option<(f64, f64)> {
 /// the end of the timeline can show its last frame; any other slice cannot show
 /// its own end, which belongs to the next slice.
 pub fn window_contains(window: Option<(f64, f64)>, time: f64, total: f64) -> bool {
+    if !time.is_finite() {
+        return false;
+    }
     match window {
         None => true,
-        Some((start, end)) => time >= start - EDGE && (time < end - EDGE || end >= total - 0.05),
+        Some((start, end)) => {
+            time >= start - EDGE
+                && (time < end - EDGE || (end >= total - 0.05 && time <= total + EDGE))
+        }
     }
 }
 
@@ -46,6 +57,12 @@ pub fn window_contains(window: Option<(f64, f64)>, time: f64, total: f64) -> boo
 /// artificial cut are dropped.
 pub fn project_window(project: &Project, start: f64, end: f64) -> Project {
     let mut window = project.clone();
+    if !start.is_finite() || !end.is_finite() || end <= start + EDGE {
+        for track in &mut window.tracks {
+            track.clips.clear();
+        }
+        return window;
+    }
     for track in &mut window.tracks {
         let clips = std::mem::take(&mut track.clips);
         track.clips = clips
@@ -115,6 +132,39 @@ mod tests {
         assert!(!window_contains(window, 125.0, 600.0));
         assert!(window_contains(Some((570.0, 600.0)), 600.0, 600.0));
         assert!(window_contains(None, 1e9, 600.0));
+    }
+
+    #[test]
+    fn fractional_duration_tail_is_reachable_without_looping() {
+        let total = 65.5;
+        let window = choose_window(65.0, total).expect("windowed");
+        assert!(
+            window.1 >= total - 0.01,
+            "tail window {window:?} must reach total {total}"
+        );
+        assert!(
+            window_contains(Some(window), 65.0, total),
+            "playhead at 65.0 must be inside {window:?}"
+        );
+        assert!(
+            window_contains(Some(window), 65.4, total),
+            "playhead at 65.4 must be inside {window:?}"
+        );
+        assert!(
+            !window_contains(Some(window), 1e6, total),
+            "far out-of-bounds time must not be contained"
+        );
+        assert!(choose_window(f64::NAN, total).is_some());
+    }
+
+    #[test]
+    fn reversed_window_bounds_produce_no_broken_clips() {
+        let (project, _) = long_project();
+        let sliced = project_window(&project, 15.0, 5.0);
+        assert!(
+            sliced.tracks.iter().all(|t| t.clips.is_empty()),
+            "reversed range must yield no clips"
+        );
     }
 
     fn asset(duration: f64) -> MediaAsset {

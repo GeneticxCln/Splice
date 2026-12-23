@@ -5,8 +5,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::ffmpeg::Toolchain;
-use crate::filters::{ffmpeg_color, frame_filter, push_effect};
+use crate::ffmpeg::{Toolchain, local_input_arg};
+use crate::filters::{ffmpeg_color, frame_filter, overlay_frame_filter, push_effect};
 use crate::model::{
     Clip, MediaAsset, MediaKind, OverlayPlacement, Project, Track, TrackKind, TransitionKind,
     resolve_media_path,
@@ -52,7 +52,6 @@ const GRAPH_ERROR_CHARS: usize = 4000;
 
 struct InputSpec {
     path: PathBuf,
-    image: bool,
     /// Source window (start, length) in seconds. ffmpeg seeks straight to
     /// the start instead of decoding the file from the beginning.
     window: Option<(f64, f64)>,
@@ -136,11 +135,7 @@ pub fn render_project(
                 let (start, end) = source_window(clip, asset);
                 Some((start, end - start))
             };
-            inputs.push(InputSpec {
-                path,
-                image,
-                window,
-            });
+            inputs.push(InputSpec { path, window });
             input_for_clip.insert(clip.id.clone(), index);
         }
     }
@@ -148,7 +143,6 @@ pub fn render_project(
     let silence_index = inputs.len();
     inputs.push(InputSpec {
         path: PathBuf::new(),
-        image: false,
         window: None,
     });
 
@@ -167,6 +161,7 @@ pub fn render_project(
             clips: Vec::new(),
         });
 
+    let bg_color = ffmpeg_color(&project.settings.background);
     let mut visuals: Vec<Visual> = Vec::new();
     for clip in &primary.clips {
         let (label, online_duration) = prepare_visual(
@@ -177,6 +172,7 @@ pub fn render_project(
             &width,
             &height,
             options.allow_offline,
+            false,
             &mut filters,
             &mut next_label,
             &mut used_labels,
@@ -207,6 +203,7 @@ pub fn render_project(
         width,
         height,
         timeline,
+        &bg_color,
         &mut next_label,
     )?;
 
@@ -215,8 +212,7 @@ pub fn render_project(
         &base_label,
         base_end,
         timeline,
-        width,
-        height,
+        &bg_color,
         &mut filters,
         &mut next_label,
     )?;
@@ -226,7 +222,7 @@ pub fn render_project(
         if track.kind != TrackKind::Overlay {
             continue;
         }
-        let mut overlays: Vec<(&Clip, &MediaAsset, PathBuf)> = Vec::new();
+        let mut overlays: Vec<&Clip> = Vec::new();
         for clip in &track.clips {
             if clip.title.is_some() {
                 continue;
@@ -238,27 +234,23 @@ pub fn render_project(
                 continue;
             };
             let path = resolve_media_path(project_dir, asset);
-            if !path.is_file() {
+            if !path.is_file() && !options.allow_offline {
                 continue;
             }
-            if !input_for_clip.contains_key(&clip.id) {
-                continue;
-            }
-            overlays.push((clip, asset, path));
+            overlays.push(clip);
         }
-        overlays.sort_by(|a, b| a.0.start.total_cmp(&b.0.start));
-        for (clip, _asset, _path) in overlays {
-            let Some(input_index) = input_for_clip.get(&clip.id).copied() else {
-                continue;
-            };
+        overlays.sort_by(|a, b| a.start.total_cmp(&b.start));
+        for clip in overlays {
+            let input_index = input_for_clip.get(&clip.id).copied();
             let (overlay_label, _) = prepare_visual(
                 project,
                 project_dir,
                 clip,
-                Some(input_index),
+                input_index,
                 &width,
                 &height,
                 options.allow_offline,
+                true,
                 &mut filters,
                 &mut next_label,
                 &mut used_labels,
@@ -282,8 +274,8 @@ pub fn render_project(
             let mut overlay_label = overlay_label;
             let mut position = "x=0:y=0".to_string();
             if let Some(placement) = placement {
-                let scaled_width = even(((width as f64) * placement.scale).round() as u32);
-                let scaled_height = even(((height as f64) * placement.scale).round() as u32);
+                let scaled_width = even(((width as f64) * placement.scale).round() as u32).max(2);
+                let scaled_height = even(((height as f64) * placement.scale).round() as u32).max(2);
                 let scaled = used_labels.next("ovs");
                 filters.push(format!(
                     "[{overlay_label}]format=rgba,scale={scaled_width}:{scaled_height}:flags=bicubic[{scaled}]"
@@ -294,20 +286,22 @@ pub fn render_project(
                     placement.x, placement.y
                 );
             }
-            let padded = used_labels.next("ov");
+            let shifted = used_labels.next("ov");
             let start_ms = (clip.start * 1000.0).round().max(0.0) as u64;
             if start_ms > 0 {
+                // Shift timestamps instead of tpad-synthesizing thousands of
+                // blank RGBA frames for late overlays.
                 filters.push(format!(
-                    "[{overlay_label}]format=rgba,tpad=start_duration={:.3}:start_mode=add:color=black@0.0,format=yuva420p[{padded}]",
+                    "[{overlay_label}]format=yuva420p,setpts=PTS+{:.3}/TB[{shifted}]",
                     clip.start
                 ));
             } else {
-                filters.push(format!("[{overlay_label}]format=yuva420p[{padded}]"));
+                filters.push(format!("[{overlay_label}]format=yuva420p[{shifted}]"));
             }
             let next = used_labels.next("comp");
             let end = clip.start + clip.duration();
             filters.push(format!(
-                "[{composed}][{padded}]overlay={position}:enable='between(t,{:.3},{:.3})':eof_action=pass:shortest=0,format=yuv420p[{next}]",
+                "[{composed}][{shifted}]overlay={position}:enable='between(t,{:.3},{:.3})':eof_action=pass:shortest=0,format=yuv420p[{next}]",
                 clip.start, end
             ));
             composed = next;
@@ -320,6 +314,9 @@ pub fn render_project(
         .tempdir()
         .context("create title overlay directory")?;
     if write_ass(project, width, height, &temp_dir.path().join("titles.ass"))? {
+        if !tools.ass_filter {
+            bail!("cannot render titles: system ffmpeg does not provide the 'ass' (libass) filter");
+        }
         let ass_path = temp_dir.path().join("titles.ass");
         let escaped = escape_filter_path(&ass_path);
         let fontsdir = Path::new("/usr/share/fonts");
@@ -327,10 +324,10 @@ pub fn render_project(
         if fontsdir.is_dir() {
             let fonts = escape_filter_path(fontsdir);
             filters.push(format!(
-                "[{composed}]ass=filename='{escaped}':fontsdir='{fonts}'[{next}]"
+                "[{composed}]ass=filename={escaped}:fontsdir={fonts}[{next}]"
             ));
         } else {
-            filters.push(format!("[{composed}]ass=filename='{escaped}'[{next}]"));
+            filters.push(format!("[{composed}]ass=filename={escaped}[{next}]"));
         }
         composed = next;
     }
@@ -358,9 +355,6 @@ pub fn render_project(
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
     command.args(["-progress", "pipe:1", "-nostats"]);
     for input in &inputs {
-        if input.image {
-            command.args(["-loop", "1", "-framerate", "30"]);
-        }
         if let Some((start, length)) = input.window {
             command.args(["-ss", &format!("{start:.4}"), "-t", &format!("{length:.4}")]);
         }
@@ -375,7 +369,7 @@ pub fn render_project(
             // Project files can be shared, so a media path must only ever be
             // opened as a local file, never as a URL or other protocol.
             command.args(["-protocol_whitelist", "file"]);
-            command.arg("-i").arg(&input.path);
+            command.arg("-i").arg(local_input_arg(&input.path));
         }
     }
     command.args(tools.graph_file.args(&graph_path));
@@ -448,6 +442,11 @@ fn build_audio_mix(
 ) -> String {
     let mut audio_labels: Vec<String> = Vec::new();
     for track in &project.tracks {
+        let mut sorted_primary: Vec<&Clip> = Vec::new();
+        if track.kind == TrackKind::Video {
+            sorted_primary = track.clips.iter().collect();
+            sorted_primary.sort_by(|a, b| a.start.total_cmp(&b.start));
+        }
         for clip in &track.clips {
             if track.muted || clip.audio.muted {
                 continue;
@@ -467,6 +466,28 @@ fn build_audio_mix(
             if clip.duration() <= 0.001 {
                 continue;
             }
+            // Apply automatic audio crossfades across primary-track video
+            // transitions when the user hasn't configured manual fades.
+            let mut auto_fade_in = 0.0_f64;
+            let mut auto_fade_out = 0.0_f64;
+            if track.kind == TrackKind::Video
+                && let Some(pos) = sorted_primary.iter().position(|c| c.id == clip.id)
+            {
+                if pos > 0 {
+                    let prev = sorted_primary[pos - 1];
+                    let overlap = (prev.start + prev.duration()) - clip.start;
+                    if overlap > 0.03 {
+                        auto_fade_in = overlap;
+                    }
+                }
+                if pos + 1 < sorted_primary.len() {
+                    let next = sorted_primary[pos + 1];
+                    let overlap = (clip.start + clip.duration()) - next.start;
+                    if overlap > 0.03 {
+                        auto_fade_out = overlap;
+                    }
+                }
+            }
             let label = used_labels.next("a");
             let mut chain = String::new();
             // The input is already seeked to the clip's in-point.
@@ -479,11 +500,21 @@ fn build_audio_mix(
             );
             let volume = clip.audio.volume.clamp(0.0, 2.0);
             let _ = write!(chain, ",volume={volume:.4}");
-            let fade_in = clip.audio.fade_in.clamp(0.0, duration);
+            let fade_in = if clip.audio.fade_in > 0.001 {
+                clip.audio.fade_in
+            } else {
+                auto_fade_in
+            }
+            .clamp(0.0, duration);
             if fade_in > 0.001 {
                 let _ = write!(chain, ",afade=t=in:st=0:d={fade_in:.4}");
             }
-            let fade_out = clip.audio.fade_out.clamp(0.0, duration);
+            let fade_out = if clip.audio.fade_out > 0.001 {
+                clip.audio.fade_out
+            } else {
+                auto_fade_out
+            }
+            .clamp(0.0, duration);
             if fade_out > 0.001 {
                 let start = (duration - fade_out).max(0.0);
                 let _ = write!(chain, ",afade=t=out:st={start:.4}:d={fade_out:.4}");
@@ -505,7 +536,7 @@ fn build_audio_mix(
         }
         1 => {
             filters.push(format!(
-                "[{}]alimiter=limit=0.95,apad,atrim=duration={timeline:.3},asetpts=PTS-STARTPTS[{audio_out}]",
+                "[{}]alimiter=limit=0.95:level=false:latency=true,apad,atrim=duration={timeline:.3},asetpts=PTS-STARTPTS[{audio_out}]",
                 audio_labels[0]
             ));
         }
@@ -516,7 +547,7 @@ fn build_audio_mix(
             }
             let _ = write!(
                 chain,
-                "amix=inputs={count}:duration=longest:normalize=0:dropout_transition=0,alimiter=limit=0.95,apad,atrim=duration={timeline:.3},asetpts=PTS-STARTPTS[{audio_out}]"
+                "amix=inputs={count}:duration=longest:normalize=0:dropout_transition=0,alimiter=limit=0.95:level=false:latency=true,apad,atrim=duration={timeline:.3},asetpts=PTS-STARTPTS[{audio_out}]"
             );
             filters.push(chain);
         }
@@ -540,8 +571,13 @@ fn apply_rgba_motion(
 ) -> String {
     let duration = duration.max(0.01);
     let rotation = clip.motion.rotation_expression(duration);
-    let opacity = clip.motion.opacity_expression(duration);
-    if rotation.is_none() && opacity.is_none() {
+    let const_opacity = clip.motion.constant_opacity(duration);
+    let opacity = if const_opacity.is_some() {
+        None
+    } else {
+        clip.motion.opacity_expression(duration)
+    };
+    if rotation.is_none() && const_opacity.is_none() && opacity.is_none() {
         return label;
     }
 
@@ -552,15 +588,37 @@ fn apply_rgba_motion(
             ",rotate=angle='{rotation}':fillcolor=black@0:ow=iw:oh=ih"
         );
     }
-    if let Some(opacity) = opacity {
-        let _ = write!(
-            chain,
-            ",geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({opacity})'"
-        );
-    }
+    let motion_label = if let Some(alpha) = const_opacity {
+        let _ = write!(chain, ",colorchannelmixer=aa={alpha:.6}");
+        let out = labels.next("motion");
+        filters.push(format!("{chain}[{out}]"));
+        out
+    } else if let Some(opacity) = opacity {
+        // Evaluate animated opacity on a 2x2 mask (4 pixels/frame instead of
+        // 2M+ pixels/frame in full-HD geq), scale up with nearest-neighbor,
+        // multiply with the rotated/source alpha plane, and merge back.
+        let src = labels.next("msrc");
+        let a_in = labels.next("main");
+        let orig_a = labels.next("moriga");
+        let mask = labels.next("mmask");
+        let new_a = labels.next("mnewa");
+        let out = labels.next("motion");
+        filters.push(format!("{chain},split[{src}][{a_in}]"));
+        filters.push(format!("[{a_in}]alphaextract[{orig_a}]"));
+        filters.push(format!(
+            "color=c=black:s=2x2:r=30:d={duration:.4},format=gray,geq=lum='255*({opacity})':cb=128:cr=128,scale={width}:{height}:flags=neighbor[{mask}]"
+        ));
+        filters.push(format!(
+            "[{orig_a}][{mask}]blend=all_mode=multiply:shortest=1[{new_a}]"
+        ));
+        filters.push(format!("[{src}][{new_a}]alphamerge[{out}]"));
+        out
+    } else {
+        let out = labels.next("motion");
+        filters.push(format!("{chain}[{out}]"));
+        out
+    };
 
-    let motion_label = labels.next("motion");
-    filters.push(format!("{chain}[{motion_label}]"));
     // Composite only after rotation and alpha reduction. Putting the opaque
     // background in the motion chain would fade the background with the clip.
     if let Some(background) = background {
@@ -588,6 +646,7 @@ fn prepare_visual(
     width: &u32,
     height: &u32,
     allow_offline: bool,
+    is_overlay: bool,
     filters: &mut Vec<String>,
     next_label: &mut usize,
     labels: &mut LabelAllocator,
@@ -620,30 +679,37 @@ fn prepare_visual(
     let input = input_index.expect("input checked");
     let mut chain = String::new();
     let requested = clip.duration().max(0.01);
-    let framing = frame_filter(
-        *width,
-        *height,
-        project.settings.framing,
-        &project.settings.background,
-    );
+    let framing = if is_overlay {
+        overlay_frame_filter(*width, *height, project.settings.framing)
+    } else {
+        frame_filter(
+            *width,
+            *height,
+            project.settings.framing,
+            &project.settings.background,
+        )
+    };
 
     if asset.kind == MediaKind::Image {
+        // Decode the still image once and loop its frame in the filter graph;
+        // works across PNG, JPEG, WebP, BMP, TIFF, AVIF, and `%d` paths.
         let _ = write!(
             chain,
-            "[{input}:v]trim=duration={requested:.4},setpts=PTS-STARTPTS,{framing},setsar=1,fps=30"
+            "[{input}:v]loop=loop=-1:size=1:start=0,setpts=N/(30*TB),{framing},setsar=1,fps=30,trim=duration={requested:.4},setpts=PTS-STARTPTS"
         );
     } else {
         let (start, end) = source_window(clip, asset);
         let available = (end - start).max(0.01);
         let extra = (requested - available).max(0.0);
+        // Always include a small safety clone-pad before final trim so a video
+        // stream that ends slightly earlier than container format.duration can
+        // never hit EOF before a downstream xfade offset.
+        let pad = (extra + 0.5).max(0.5);
         // The input is already seeked to `start`, so only the length is cut.
         let _ = write!(
             chain,
-            "[{input}:v]trim=duration={available:.4},setpts=PTS-STARTPTS,{framing},setsar=1,fps=30"
+            "[{input}:v]trim=duration={available:.4},setpts=PTS-STARTPTS,{framing},setsar=1,fps=30,tpad=stop_mode=clone:stop_duration={pad:.4},trim=duration={requested:.4},setpts=PTS-STARTPTS"
         );
-        if extra > 0.01 {
-            let _ = write!(chain, ",tpad=stop_mode=clone:stop_duration={extra:.4}");
-        }
     }
 
     for effect in &clip.effects {
@@ -657,9 +723,10 @@ fn prepare_visual(
         );
     }
 
+    let pixel_format = if is_overlay { "yuva420p" } else { "yuv420p" };
     let _ = write!(
         chain,
-        ",format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[{label}]"
+        ",format={pixel_format},settb=AVTB,setpts=PTS-STARTPTS[{label}]"
     );
     filters.push(chain);
     Ok((label, Some(requested)))
@@ -680,14 +747,12 @@ fn push_offline_placeholder(
         "color=c=0x11151b:s={width}x{height}:r=30:d={:.3},format=yuv420p",
         duration.max(0.01)
     );
-    if !title_slot {
-        if let Some(font) = font {
-            let _ = write!(
-                chain,
-                ",drawtext=fontfile='{}':text='MEDIA OFFLINE':fontcolor=0xFF6B7A:fontsize=42:x=(w-text_w)/2:y=(h-text_h)/2:borderw=2:bordercolor=0x0D1016",
-                escape_filter_path(Path::new(font))
-            );
-        }
+    if !title_slot && let Some(font) = font {
+        let _ = write!(
+            chain,
+            ",drawtext=fontfile={}:text='MEDIA OFFLINE':fontcolor=0xFF6B7A:fontsize=42:x=(w-text_w)/2:y=(h-text_h)/2:borderw=2:bordercolor=0x0D1016",
+            escape_filter_path(Path::new(font))
+        );
     }
     let _ = write!(chain, ",settb=AVTB[{label}]");
     filters.push(chain);
@@ -699,12 +764,13 @@ fn build_primary(
     width: u32,
     height: u32,
     timeline: f64,
+    bg_color: &str,
     next_label: &mut usize,
 ) -> Result<(String, f64)> {
     if visuals.is_empty() {
         let label = format!("base{}", next_label_suffix(next_label));
         filters.push(format!(
-            "color=c=0x101318:s={width}x{height}:r=30:d={timeline:.3},format=yuv420p,settb=AVTB[{label}]"
+            "color=c={bg_color}:s={width}x{height}:r=30:d={timeline:.3},format=yuv420p,settb=AVTB[{label}]"
         ));
         return Ok((label, timeline));
     }
@@ -717,7 +783,7 @@ fn build_primary(
             let gap = visual.start - last_end;
             let gap_label = format!("gap{}", next_label_suffix(next_label));
             filters.push(format!(
-                "color=c=0x101318:s={width}x{height}:r=30:d={gap:.4},format=yuv420p,settb=AVTB[{gap_label}]"
+                "color=c={bg_color}:s={width}x{height}:r=30:d={gap:.4},format=yuv420p,settb=AVTB[{gap_label}]"
             ));
             match current.take() {
                 Some((label, _end)) => {
@@ -785,8 +851,7 @@ fn trim_and_pad(
     label: &str,
     end: f64,
     timeline: f64,
-    width: u32,
-    height: u32,
+    bg_color: &str,
     filters: &mut Vec<String>,
     next_label: &mut usize,
 ) -> Result<(String, f64)> {
@@ -794,14 +859,13 @@ fn trim_and_pad(
     let pad = (timeline - end).max(0.0);
     if pad > 0.01 {
         filters.push(format!(
-            "[{label}]tpad=stop_mode=add:stop_duration={pad:.4}:color=black,trim=duration={timeline:.4},setpts=PTS-STARTPTS,format=yuv420p,settb=AVTB[{output}]"
+            "[{label}]tpad=stop_mode=add:stop_duration={pad:.4}:color={bg_color},trim=duration={timeline:.4},setpts=PTS-STARTPTS,format=yuv420p,settb=AVTB[{output}]"
         ));
     } else {
         filters.push(format!(
             "[{label}]trim=duration={timeline:.4},setpts=PTS-STARTPTS,format=yuv420p,settb=AVTB[{output}]"
         ));
     }
-    let _ = (width, height);
     Ok((output, timeline))
 }
 
@@ -826,7 +890,7 @@ impl LabelAllocator {
 }
 
 fn even(value: u32) -> u32 {
-    if value % 2 == 0 { value } else { value - 1 }
+    value & !1
 }
 
 fn command_display(command: &Command) -> String {
@@ -903,20 +967,17 @@ mod tests {
         );
 
         assert_eq!(output, "motioncomp0");
-        assert_eq!(filters.len(), 3);
-
-        let motion = &filters[0];
-        let rotate_at = motion.find("rotate=").expect("rotation filter");
-        let alpha_at = motion.find("geq=").expect("opacity filter");
-        assert!(rotate_at < alpha_at);
-        assert!(motion.contains("a='alpha(X,Y)*("));
-        assert!(!motion.contains("overlay="));
-
-        assert!(filters[1].contains("color=c=0x112233"));
+        assert!(filters[0].contains("rotate="));
+        assert!(filters.iter().any(|f| f.contains("alphamerge[motion0]")));
+        let bg = filters
+            .iter()
+            .find(|f| f.contains("[motionbg0]"))
+            .expect("background generator");
+        assert!(bg.contains("color=c=0x112233"));
+        let comp = filters.last().expect("composite");
         assert!(
-            filters[2].starts_with("[motionbg0][motion0]overlay="),
-            "background must composite the post-motion frame: {}",
-            filters[2]
+            comp.starts_with("[motionbg0][motion0]overlay="),
+            "background must composite the post-motion frame: {comp}"
         );
     }
 }

@@ -11,19 +11,43 @@ pub fn reflow_primary_ordered(project: &mut Project) {
         return;
     };
     let mut cursor = 0.0_f64;
+    let mut prev_duration = 0.0_f64;
+    let mut prev_overlap = 0.0_f64;
     for (index, clip) in track.clips.iter_mut().enumerate() {
-        let overlap = clip
-            .transition
-            .as_ref()
-            .map(|transition| transition.duration.max(0.0))
-            .unwrap_or(0.0);
+        let duration = clip.duration();
         if index == 0 {
             clip.start = 0.0;
+            clip.transition = None;
+            prev_overlap = 0.0;
         } else {
-            let overlap = overlap.min(cursor * 0.5).min(clip.duration() * 0.5);
+            let requested = clip
+                .transition
+                .as_ref()
+                .map(|transition| {
+                    if transition.duration.is_finite() {
+                        transition.duration.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+            // Clamp against half of the previous clip's duration (not the
+            // cumulative timeline cursor), half of this clip's duration, and
+            // the previous clip's remaining un-transitioned span so clips can
+            // never invert order or form a 3-way transition overlap.
+            let prev_free = (prev_duration - prev_overlap).max(0.0);
+            let overlap = requested
+                .min(prev_duration * 0.5)
+                .min(prev_free)
+                .min(duration * 0.5);
+            if let Some(transition) = &mut clip.transition {
+                transition.duration = overlap;
+            }
             clip.start = (cursor - overlap).max(0.0);
+            prev_overlap = overlap;
         }
-        cursor = clip.start + clip.duration();
+        cursor = clip.start + duration;
+        prev_duration = duration;
     }
 }
 
@@ -57,6 +81,9 @@ pub fn add_asset_to_voiceover(
     asset: &MediaAsset,
     start: f64,
 ) -> Result<String> {
+    if asset.kind != MediaKind::Audio {
+        bail!("voiceover track only accepts audio assets");
+    }
     let mut clip = default_clip_for(asset, start.max(0.0));
     clip.name = format!("Voiceover — {}", asset.name);
     let id = clip.id.clone();
@@ -83,6 +110,9 @@ pub fn add_asset_to_overlay(
     asset: &MediaAsset,
     start: f64,
 ) -> Result<String> {
+    if asset.kind == MediaKind::Audio {
+        bail!("overlay track only accepts video or image assets");
+    }
     let clip = default_clip_for(asset, start.max(0.0));
     let id = clip.id.clone();
     let track = project
@@ -115,12 +145,14 @@ pub fn split_clip(project: &mut Project, clip_id: &str, at: f64) -> Result<Optio
     let (left_motion, right_motion) = original.motion.split(offset);
     let mut left = original.clone();
     left.out_point = left.in_point + offset;
+    left.audio.fade_out = 0.0;
     left.motion = left_motion;
     let mut right = original;
     right.id = new_id("clip");
     right.name = format!("{} (split)", right.name);
     right.start = at;
     right.in_point += offset;
+    right.audio.fade_in = 0.0;
     right.transition = None;
     right.motion = right_motion;
     for effect in &mut right.effects {
@@ -128,9 +160,13 @@ pub fn split_clip(project: &mut Project, clip_id: &str, at: f64) -> Result<Optio
     }
     let right_id = right.id.clone();
 
+    let track_kind = project.tracks[track_index].kind;
     let track = &mut project.tracks[track_index];
     track.clips[clip_index] = left;
     track.clips.insert(clip_index + 1, right);
+    if track_kind == TrackKind::Video {
+        reflow_primary_ordered(project);
+    }
     Ok(Some(right_id))
 }
 
@@ -148,6 +184,7 @@ pub fn duplicate_clip(project: &mut Project, clip_id: &str) -> Result<Option<Str
     let mut duplicate = original.clone();
     duplicate.id = new_id("clip");
     duplicate.name = format!("{} copy", duplicate.name);
+    duplicate.transition = None;
     for effect in &mut duplicate.effects {
         effect.id = new_id("fx");
     }
@@ -155,13 +192,32 @@ pub fn duplicate_clip(project: &mut Project, clip_id: &str) -> Result<Option<Str
     let track_kind = project.tracks[track_index].kind;
     if track_kind == TrackKind::Video {
         duplicate.start = original.start + original.duration();
-        duplicate.transition = None;
         project.tracks[track_index]
             .clips
             .insert(clip_index + 1, duplicate);
         reflow_primary_ordered(project);
     } else {
-        duplicate.start = original.start + original.duration();
+        let mut candidate = original.start + original.duration();
+        let dur = duplicate.duration();
+        // Avoid stacking directly on top of another clip on the same track.
+        loop {
+            let blocker = project.tracks[track_index]
+                .clips
+                .iter()
+                .filter(|other| {
+                    let other_end = other.start + other.duration();
+                    other.start < candidate + dur - 0.001 && other_end > candidate + 0.001
+                })
+                .map(|other| other.start + other.duration())
+                .fold(None::<f64>, |acc, end| {
+                    Some(acc.map_or(end, |a| a.max(end)))
+                });
+            match blocker {
+                Some(end) if end > candidate => candidate = end,
+                _ => break,
+            }
+        }
+        duplicate.start = candidate;
         project.tracks[track_index]
             .clips
             .insert(clip_index + 1, duplicate);
@@ -211,7 +267,9 @@ pub fn move_primary_clip_by(project: &mut Project, clip_id: &str, delta: isize) 
     let Some(index) = track.clips.iter().position(|clip| clip.id == clip_id) else {
         return false;
     };
-    let target = (index as isize + delta).clamp(0, track.clips.len() as isize - 1) as usize;
+    let target = (index as isize)
+        .saturating_add(delta)
+        .clamp(0, track.clips.len() as isize - 1) as usize;
     if target == index {
         return false;
     }
@@ -297,6 +355,25 @@ pub fn move_clip_to_track(project: &mut Project, clip_id: &str, track_id: &str) 
 
 pub fn clip_track_kind(project: &Project, clip_id: &str) -> Option<TrackKind> {
     project.clip_by_id(clip_id).map(|(track, _)| track.kind)
+}
+
+/// Removes an unused media asset from the project library. Refuses to remove an
+/// asset that is still referenced by one or more timeline clips.
+pub fn remove_media_asset(project: &mut Project, media_id: &str) -> Result<()> {
+    let in_use = project.tracks.iter().any(|track| {
+        track
+            .clips
+            .iter()
+            .any(|clip| clip.media_id.as_deref() == Some(media_id))
+    });
+    if in_use {
+        bail!("cannot remove media that is still used on the timeline");
+    }
+    let Some(index) = project.media.iter().position(|asset| asset.id == media_id) else {
+        bail!("media asset {media_id} does not exist");
+    };
+    project.media.remove(index);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -544,5 +621,120 @@ mod tests {
         assert!(move_clip_to_track(&mut project, &title, "track-video-1").is_err());
         assert!(move_clip_to_track(&mut project, "missing", "track-video-1").is_err());
         assert_eq!(project, before, "a refused move changes nothing");
+    }
+
+    #[test]
+    fn reflow_clamps_transition_to_previous_clip_duration_not_cumulative_cursor() {
+        let (mut project, ids) = project_with_clips(&[10.0, 0.4, 10.0]);
+        project.clip_by_id_mut(&ids[2]).unwrap().1.transition = Some(Transition {
+            kind: TransitionKind::Fade,
+            duration: 2.0,
+        });
+        reflow_primary_ordered(&mut project);
+        let s = starts(&project);
+        assert!(
+            s[2] >= s[1] + 0.2 - 1e-9,
+            "clip 2 ({}) must never start before half of clip 1 ({})",
+            s[2],
+            s[1]
+        );
+    }
+
+    #[test]
+    fn split_inside_transition_reflows_primary_and_clears_interior_fades() {
+        let (mut project, ids) = project_with_clips(&[4.0, 4.0]);
+        project.clip_by_id_mut(&ids[0]).unwrap().1.audio.fade_in = 0.5;
+        project.clip_by_id_mut(&ids[0]).unwrap().1.audio.fade_out = 0.5;
+        project.clip_by_id_mut(&ids[1]).unwrap().1.transition = Some(Transition {
+            kind: TransitionKind::Fade,
+            duration: 1.0,
+        });
+        reflow_primary_ordered(&mut project);
+        // Split clip 0 at 3.5 (inside the 3.0..4.0 overlap with clip 1).
+        let right = split_clip(&mut project, &ids[0], 3.5).unwrap().unwrap();
+        let clips = &project.primary_video_track().unwrap().clips;
+        assert_eq!(clips.len(), 3);
+        assert!(
+            clips[1].start <= clips[2].start + 1e-9,
+            "clips must stay ordered: {:?}",
+            starts(&project)
+        );
+        assert_eq!(project.clip_by_id(&ids[0]).unwrap().1.audio.fade_out, 0.0);
+        assert_eq!(project.clip_by_id(&right).unwrap().1.audio.fade_in, 0.0);
+    }
+
+    #[test]
+    fn reflow_clears_dormant_transition_on_first_clip() {
+        let (mut project, ids) = project_with_clips(&[2.0, 2.0]);
+        project.clip_by_id_mut(&ids[1]).unwrap().1.transition = Some(Transition {
+            kind: TransitionKind::Fade,
+            duration: 0.5,
+        });
+        assert!(delete_clip(&mut project, &ids[0]));
+        assert!(
+            project.primary_video_track().unwrap().clips[0]
+                .transition
+                .is_none(),
+            "first clip must not keep a dormant transition"
+        );
+    }
+
+    #[test]
+    fn add_asset_checks_media_kind_and_duplicate_avoids_overlay_stacking() {
+        let mut project = Project::new("t");
+        let audio = asset(MediaKind::Audio, 5.0);
+        let video = asset(MediaKind::Video, 5.0);
+        project.media.push(audio.clone());
+        project.media.push(video.clone());
+        assert!(add_asset_to_overlay(&mut project, &audio, 0.0).is_err());
+        assert!(add_asset_to_voiceover(&mut project, &video, 0.0).is_err());
+
+        let first = add_asset_to_overlay(&mut project, &video, 0.0).unwrap();
+        let _second = add_asset_to_overlay(&mut project, &video, 5.0).unwrap();
+        let copy = duplicate_clip(&mut project, &first).unwrap().unwrap();
+        assert!(
+            project.clip_by_id(&copy).unwrap().1.start >= 10.0 - 1e-9,
+            "duplicate on overlay must not stack directly on top of an existing clip"
+        );
+    }
+
+    #[test]
+    fn add_title_does_not_panic_when_overlay_track_is_missing() {
+        let mut project = Project::new("t");
+        project.tracks.retain(|t| t.kind != TrackKind::Overlay);
+        let id = project.add_title(Title::opening("Hi"), 0.0, 2.0);
+        assert!(project.clip_by_id(&id).is_some());
+    }
+
+    #[test]
+    fn remove_media_asset_removes_unused_and_refuses_in_use() {
+        let (mut project, ids) = project_with_clips(&[2.0]);
+        let media_id = project.media[0].id.clone();
+        assert!(remove_media_asset(&mut project, &media_id).is_err());
+        assert!(delete_clip(&mut project, &ids[0]));
+        remove_media_asset(&mut project, &media_id).expect("unused media removed");
+        assert!(project.media.is_empty());
+    }
+
+    #[test]
+    fn reflow_saves_clamped_transition_duration_back_to_clip() {
+        let (mut project, ids) = project_with_clips(&[10.0, 0.4, 10.0]);
+        project.clip_by_id_mut(&ids[2]).unwrap().1.transition = Some(Transition {
+            kind: TransitionKind::Fade,
+            duration: 2.0,
+        });
+        reflow_primary_ordered(&mut project);
+        let duration = project
+            .clip_by_id(&ids[2])
+            .unwrap()
+            .1
+            .transition
+            .as_ref()
+            .unwrap()
+            .duration;
+        assert!(
+            (duration - 0.2).abs() < 1e-9,
+            "clamped transition duration must be saved back to clip, got {duration}"
+        );
     }
 }

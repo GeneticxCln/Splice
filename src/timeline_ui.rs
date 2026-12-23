@@ -204,12 +204,13 @@ fn show_storyboard(
 
     let card_size = Vec2::new(148.0, 102.0);
     let connector_width = 34.0;
-    let mut rects: Vec<(String, Rect)> = Vec::new();
 
     ScrollArea::horizontal()
         .id_salt("storyboard-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let mut rects: Vec<(String, Rect)> = Vec::with_capacity(clips.len());
+            let mut responses: Vec<(usize, Rect, egui::Response)> = Vec::with_capacity(clips.len());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for (index, clip) in clips.iter().enumerate() {
@@ -261,101 +262,92 @@ fn show_storyboard(
                         selected,
                     );
                     rects.push((clip.id.clone(), rect));
+                    responses.push((index, rect, response));
+                }
+            });
 
-                    if response.clicked() {
-                        actions.push(TimelineAction::SelectClip(clip.id.clone()));
-                    }
-                    if response.double_clicked() {
-                        actions.push(TimelineAction::Seek(clip.start));
-                    }
-                    if response.drag_started() {
-                        state.storyboard = Some(StoryboardDragState {
-                            clip_id: clip.id.clone(),
-                            target_index: index,
-                            insert_x: rect.center().x,
-                        });
-                    }
-                    if response.dragged() {
-                        if let Some(pointer) = ui.ctx().pointer_interact_pos() {
-                            let mut target = 0usize;
-                            let mut insert_x = rects
-                                .last()
-                                .map(|(_, rect)| rect.right() + connector_width * 0.5)
-                                .unwrap_or(rect.left());
-                            for (other_id, other_rect) in &rects {
-                                if *other_id == clip.id {
-                                    continue;
-                                }
-                                if pointer.x > other_rect.center().x {
-                                    target += 1;
-                                    insert_x = other_rect.right() + connector_width * 0.5;
-                                } else if target == 0 {
-                                    insert_x = other_rect.left() - connector_width * 0.5;
-                                }
-                            }
-                            if target == rects.len().saturating_sub(1)
-                                && pointer.x > rect.center().x
-                            {
-                                insert_x = rect.right() + connector_width * 0.5;
-                            }
-                            state.storyboard = Some(StoryboardDragState {
-                                clip_id: clip.id.clone(),
-                                target_index: target,
-                                insert_x,
-                            });
-                        }
-                    }
-                    if response.drag_stopped() {
-                        if let Some(drag) = state.storyboard.take() {
-                            actions.push(TimelineAction::ReorderPrimary {
-                                clip_id: drag.clip_id,
-                                target_index: drag.target_index,
-                            });
-                        }
-                    }
+            // Evaluate clicks, drags, and context menus after every card rect
+            // is populated so dragging rightward can target subsequent cards.
+            for (index, rect, response) in responses {
+                let clip = &clips[index];
+                if response.clicked() {
+                    actions.push(TimelineAction::SelectClip(clip.id.clone()));
+                }
+                if response.double_clicked() {
+                    actions.push(TimelineAction::Seek(clip.start));
+                }
+                if response.drag_started() {
+                    state.storyboard = Some(StoryboardDragState {
+                        clip_id: clip.id.clone(),
+                        target_index: index,
+                        insert_x: rect.center().x,
+                    });
+                }
+                if response.dragged()
+                    && let Some(pointer) = ui.ctx().pointer_interact_pos()
+                {
+                    let (target, insert_x) =
+                        storyboard_drop_target(&rects, &clip.id, rect, pointer.x, connector_width);
+                    state.storyboard = Some(StoryboardDragState {
+                        clip_id: clip.id.clone(),
+                        target_index: target,
+                        insert_x,
+                    });
+                }
+                if response.drag_stopped()
+                    && let Some(drag) = state.storyboard.take()
+                {
+                    actions.push(TimelineAction::ReorderPrimary {
+                        clip_id: drag.clip_id,
+                        target_index: drag.target_index,
+                    });
+                }
 
-                    let clip_id = clip.id.clone();
-                    response.context_menu(|ui| {
-                        if ui.button("Select").clicked() {
-                            actions.push(TimelineAction::SelectClip(clip_id.clone()));
-                            ui.close();
-                        }
-                        if ui.button("Seek here").clicked() {
-                            actions.push(TimelineAction::Seek(clip.start));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Split at playhead").clicked() {
-                            actions.push(TimelineAction::Command(
-                                TimelineCommand::SplitAtPlayhead(clip_id.clone()),
-                            ));
-                            ui.close();
-                        }
-                        if ui.button("Duplicate").clicked() {
-                            actions.push(TimelineAction::Command(TimelineCommand::Duplicate(
-                                clip_id.clone(),
-                            )));
-                            ui.close();
-                        }
-                        if ui.button("Delete").clicked() {
-                            actions.push(TimelineAction::Command(TimelineCommand::Delete(
-                                clip_id.clone(),
-                            )));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Move left").clicked() {
-                            actions.push(TimelineAction::Command(TimelineCommand::MoveLeft(
-                                clip_id.clone(),
-                            )));
-                            ui.close();
-                        }
-                        if ui.button("Move right").clicked() {
-                            actions.push(TimelineAction::Command(TimelineCommand::MoveRight(
-                                clip_id.clone(),
-                            )));
-                            ui.close();
-                        }
+                let clip_id = clip.id.clone();
+                let start = clip.start;
+                let allow_transition = index > 0 && clip.title.is_none();
+                response.context_menu(|ui| {
+                    if ui.button("Select").clicked() {
+                        actions.push(TimelineAction::SelectClip(clip_id.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Seek here").clicked() {
+                        actions.push(TimelineAction::Seek(start));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Split at playhead").clicked() {
+                        actions.push(TimelineAction::Command(TimelineCommand::SplitAtPlayhead(
+                            clip_id.clone(),
+                        )));
+                        ui.close();
+                    }
+                    if ui.button("Duplicate").clicked() {
+                        actions.push(TimelineAction::Command(TimelineCommand::Duplicate(
+                            clip_id.clone(),
+                        )));
+                        ui.close();
+                    }
+                    if ui.button("Delete").clicked() {
+                        actions.push(TimelineAction::Command(TimelineCommand::Delete(
+                            clip_id.clone(),
+                        )));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Move left").clicked() {
+                        actions.push(TimelineAction::Command(TimelineCommand::MoveLeft(
+                            clip_id.clone(),
+                        )));
+                        ui.close();
+                    }
+                    if ui.button("Move right").clicked() {
+                        actions.push(TimelineAction::Command(TimelineCommand::MoveRight(
+                            clip_id.clone(),
+                        )));
+                        ui.close();
+                    }
+                    if allow_transition {
                         ui.separator();
                         ui.menu_button("Incoming transition", |ui| {
                             if ui.button("None").clicked() {
@@ -373,9 +365,9 @@ fn show_storyboard(
                                 }
                             }
                         });
-                    });
-                }
-            });
+                    }
+                });
+            }
 
             if let Some(drag) = &state.storyboard {
                 let painter = ui.painter();
@@ -559,35 +551,39 @@ fn show_tracks(
                     ui.id().with("timeline-ruler"),
                     Sense::click_and_drag(),
                 );
-                if ruler_response.clicked() || ruler_response.dragged() {
-                    if let Some(pointer) = ui.ctx().pointer_interact_pos() {
-                        let time = (((pointer.x - canvas.left()) / zoom)
-                            .clamp(0.0, duration as f32)) as f64;
-                        actions.push(TimelineAction::Seek(round_time(time)));
-                    }
+                if (ruler_response.clicked() || ruler_response.dragged())
+                    && let Some(pointer) = ui.ctx().pointer_interact_pos()
+                {
+                    let time =
+                        (((pointer.x - canvas.left()) / zoom).clamp(0.0, duration as f32)) as f64;
+                    actions.push(TimelineAction::Seek(round_time(time)));
                 }
 
-                if canvas_response.clicked() && !ruler_response.hovered() {
-                    if let Some(pointer) = ui.ctx().pointer_interact_pos() {
-                        let time = (((pointer.x - canvas.left()) / zoom)
-                            .clamp(0.0, duration as f32)) as f64;
-                        actions.push(TimelineAction::Seek(round_time(time)));
-                        actions.push(TimelineAction::ClearSelection);
-                    }
+                if canvas_response.clicked()
+                    && !ruler_response.hovered()
+                    && let Some(pointer) = ui.ctx().pointer_interact_pos()
+                {
+                    let time =
+                        (((pointer.x - canvas.left()) / zoom).clamp(0.0, duration as f32)) as f64;
+                    actions.push(TimelineAction::Seek(round_time(time)));
+                    actions.push(TimelineAction::ClearSelection);
                 }
 
-                let mut clip_rects: Vec<(String, Rect)> = Vec::new();
                 let tracks: Vec<Track> = project.tracks.clone();
                 for (row_index, track) in tracks.iter().enumerate() {
                     let row_top = canvas.top() + RULER_HEIGHT + row_index as f32 * TRACK_HEIGHT;
-                    for clip in &track.clips {
+                    let mut row_clips: Vec<(usize, &Clip, Rect)> =
+                        Vec::with_capacity(track.clips.len());
+
+                    // Pass 1: paint clip bodies and register clip-body hit targets.
+                    for (clip_index, clip) in track.clips.iter().enumerate() {
                         let x = canvas.left() + clip.start as f32 * zoom;
                         let w = (clip.duration() as f32 * zoom).max(14.0);
                         let rect = Rect::from_min_size(
                             Pos2::new(x, row_top + 4.0),
                             Vec2::new(w, TRACK_HEIGHT - 8.0),
                         );
-                        clip_rects.push((clip.id.clone(), rect));
+                        row_clips.push((clip_index, clip, rect));
                         let clip_missing = is_missing(missing, clip);
                         paint_timeline_clip(
                             ui,
@@ -607,92 +603,10 @@ fn show_tracks(
                                     .unwrap_or(false),
                             selected == Some(clip.id.as_str()),
                         );
-                        paint_transition_marker(ui, rect, clip, zoom);
-                        paint_audio_fades(ui, rect, clip);
-
-                        let mut keyframe_hovered = false;
-                        if !clip.motion.keyframes.is_empty() {
-                            let motion_duration = clip.duration().max(0.01);
-                            let origin = clip.motion.origin;
-                            for (index, keyframe) in clip.motion.keyframes.iter().enumerate() {
-                                let local_time = keyframe.time - origin;
-                                if local_time < -0.001 || local_time > motion_duration + 0.001 {
-                                    continue;
-                                }
-                                let fraction =
-                                    (local_time / motion_duration).clamp(0.0, 1.0) as f32;
-                                let center = Pos2::new(
-                                    rect.left() + fraction * rect.width(),
-                                    rect.bottom() - 5.0,
-                                );
-                                ui.painter().add(egui::Shape::convex_polygon(
-                                    vec![
-                                        Pos2::new(center.x, center.y - 4.0),
-                                        Pos2::new(center.x + 4.0, center.y),
-                                        Pos2::new(center.x, center.y + 4.0),
-                                        Pos2::new(center.x - 4.0, center.y),
-                                    ],
-                                    theme::ACCENT,
-                                    Stroke::new(1.0_f32, Color32::BLACK),
-                                ));
-                                let marker_resp = ui.interact(
-                                    Rect::from_center_size(center, Vec2::splat(11.0)),
-                                    ui.id().with(("timeline-keyframe", clip.id.as_str(), index)),
-                                    Sense::click_and_drag(),
-                                );
-                                if marker_resp.hovered() {
-                                    keyframe_hovered = true;
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if marker_resp.clicked() {
-                                    actions.push(TimelineAction::SelectClip(clip.id.clone()));
-                                    actions.push(TimelineAction::Seek(clip.start + local_time));
-                                }
-                                if marker_resp.drag_started() {
-                                    actions.push(TimelineAction::SelectClip(clip.id.clone()));
-                                    state.keyframe = Some(KeyframeDragState {
-                                        clip_id: clip.id.clone(),
-                                        index,
-                                    });
-                                }
-                                if marker_resp.dragged() {
-                                    if let Some(drag) = &state.keyframe {
-                                        if drag.clip_id == clip.id
-                                            && drag.index == index
-                                            && let Some(pointer) = ui.ctx().pointer_interact_pos()
-                                        {
-                                            let fraction = ((pointer.x - rect.left())
-                                                / rect.width())
-                                            .clamp(0.0, 1.0);
-                                            let time = (fraction as f64 * motion_duration * 100.0)
-                                                .round()
-                                                / 100.0;
-                                            actions.push(TimelineAction::MoveKeyframe {
-                                                clip_id: clip.id.clone(),
-                                                index,
-                                                time,
-                                            });
-                                        }
-                                    }
-                                }
-                                if marker_resp.drag_stopped()
-                                    && state
-                                        .keyframe
-                                        .as_ref()
-                                        .map(|drag| drag.clip_id == clip.id && drag.index == index)
-                                        .unwrap_or(false)
-                                {
-                                    state.keyframe = None;
-                                    actions.push(TimelineAction::FinishKeyframe(clip.id.clone()));
-                                }
-                                if marker_resp.secondary_clicked() {
-                                    actions.push(TimelineAction::DeleteKeyframe {
-                                        clip_id: clip.id.clone(),
-                                        index,
-                                    });
-                                }
-                            }
+                        if allows_transition(track.kind, clip_index, clip) {
+                            paint_transition_marker(ui, rect, clip, zoom);
                         }
+                        paint_audio_fades(ui, rect, clip);
 
                         let clip_resp = ui.interact(
                             rect,
@@ -705,30 +619,29 @@ fn show_tracks(
                         if clip_resp.double_clicked() {
                             actions.push(TimelineAction::Seek(clip.start));
                         }
-                        if clip_resp.drag_started() && !keyframe_hovered && state.keyframe.is_none()
+                        if clip_resp.drag_started()
+                            && state.keyframe.is_none()
+                            && let Some(pointer) = ui.ctx().pointer_interact_pos()
                         {
-                            if let Some(pointer) = ui.ctx().pointer_interact_pos() {
-                                let time = ((pointer.x - canvas.left()) / zoom) as f64;
-                                state.drag = Some(ClipDragState {
-                                    clip_id: clip.id.clone(),
-                                    grab_offset: (time - clip.start).max(0.0),
-                                });
-                            }
+                            let time = ((pointer.x - canvas.left()) / zoom) as f64;
+                            state.drag = Some(ClipDragState {
+                                clip_id: clip.id.clone(),
+                                grab_offset: (time - clip.start).max(0.0),
+                            });
                         }
-                        if clip_resp.dragged() && !keyframe_hovered && state.keyframe.is_none() {
-                            if let Some(drag) = &state.drag {
-                                if drag.clip_id == clip.id {
-                                    if let Some(pointer) = ui.ctx().pointer_interact_pos() {
-                                        let raw = (((pointer.x - canvas.left()) / zoom) as f64)
-                                            - drag.grab_offset;
-                                        let start = snap_time(raw.max(0.0), state.snap);
-                                        actions.push(TimelineAction::MoveClip {
-                                            clip_id: clip.id.clone(),
-                                            start,
-                                        });
-                                    }
-                                }
-                            }
+                        if clip_resp.dragged()
+                            && state.keyframe.is_none()
+                            && let Some(drag) = &state.drag
+                            && drag.clip_id == clip.id
+                            && let Some(pointer) = ui.ctx().pointer_interact_pos()
+                        {
+                            let raw =
+                                (((pointer.x - canvas.left()) / zoom) as f64) - drag.grab_offset;
+                            let start = snap_time(raw.max(0.0), state.snap);
+                            actions.push(TimelineAction::MoveClip {
+                                clip_id: clip.id.clone(),
+                                start,
+                            });
                         }
                         if clip_resp.drag_stopped()
                             && state
@@ -743,6 +656,7 @@ fn show_tracks(
 
                         let clip_id = clip.id.clone();
                         let start = clip.start;
+                        let allow_transition = allows_transition(track.kind, clip_index, clip);
                         clip_resp.context_menu(|ui| {
                             if ui.button("Select").clicked() {
                                 actions.push(TimelineAction::SelectClip(clip_id.clone()));
@@ -771,34 +685,41 @@ fn show_tracks(
                                 )));
                                 ui.close();
                             }
-                            ui.separator();
-                            ui.menu_button("Incoming transition", |ui| {
-                                if ui.button("None").clicked() {
-                                    actions.push(TimelineAction::Command(
-                                        TimelineCommand::RemoveTransition(clip_id.clone()),
-                                    ));
-                                    ui.close();
-                                }
-                                for (name, kind) in TRANSITIONS {
-                                    if ui.button(*name).clicked() {
+                            if allow_transition {
+                                ui.separator();
+                                ui.menu_button("Incoming transition", |ui| {
+                                    if ui.button("None").clicked() {
                                         actions.push(TimelineAction::Command(
-                                            TimelineCommand::SetTransition(clip_id.clone(), *kind),
+                                            TimelineCommand::RemoveTransition(clip_id.clone()),
                                         ));
                                         ui.close();
                                     }
-                                }
-                            });
+                                    for (name, kind) in TRANSITIONS {
+                                        if ui.button(*name).clicked() {
+                                            actions.push(TimelineAction::Command(
+                                                TimelineCommand::SetTransition(
+                                                    clip_id.clone(),
+                                                    *kind,
+                                                ),
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
                         });
+                    }
 
-                        // Trim handles sit on top of the clip body.
-                        let handle_w = 7.0_f32.min(w * 0.25);
-                        let start_handle = Rect::from_min_size(
-                            rect.min,
-                            Vec2::new(handle_w.max(3.0), rect.height()),
-                        );
+                    // Pass 2: trim handles sit ABOVE all clip bodies on this
+                    // row so an incoming transition on clip[i+1] never occludes
+                    // clip[i]'s right trim handle.
+                    for &(_, clip, rect) in &row_clips {
+                        let handle_w = 7.0_f32.min(rect.width() * 0.25).max(3.0);
+                        let start_handle =
+                            Rect::from_min_size(rect.min, Vec2::new(handle_w, rect.height()));
                         let end_handle = Rect::from_min_size(
-                            Pos2::new(rect.right() - handle_w.max(3.0), rect.top()),
-                            Vec2::new(handle_w.max(3.0), rect.height()),
+                            Pos2::new(rect.right() - handle_w, rect.top()),
+                            Vec2::new(handle_w, rect.height()),
                         );
                         paint_trim_handle(ui, start_handle, true);
                         paint_trim_handle(ui, end_handle, false);
@@ -822,24 +743,22 @@ fn show_tracks(
                         if end_resp.drag_started() {
                             state.trim = Some(trim_state(project, clip, TrimEdge::End));
                         }
-                        if start_resp.dragged() || end_resp.dragged() {
-                            if let Some(trim) = &state.trim {
-                                if trim.clip_id == clip.id {
-                                    if let Some(pointer) = ui.ctx().pointer_interact_pos() {
-                                        let time = snap_time(
-                                            (((pointer.x - canvas.left()) / zoom) as f64).max(0.0),
-                                            state.snap,
-                                        );
-                                        let (new_start, new_in, new_out) = compute_trim(trim, time);
-                                        actions.push(TimelineAction::TrimClip {
-                                            clip_id: clip.id.clone(),
-                                            start: new_start,
-                                            in_point: new_in,
-                                            out_point: new_out,
-                                        });
-                                    }
-                                }
-                            }
+                        if (start_resp.dragged() || end_resp.dragged())
+                            && let Some(trim) = &state.trim
+                            && trim.clip_id == clip.id
+                            && let Some(pointer) = ui.ctx().pointer_interact_pos()
+                        {
+                            let time = snap_time(
+                                (((pointer.x - canvas.left()) / zoom) as f64).max(0.0),
+                                state.snap,
+                            );
+                            let (new_start, new_in, new_out) = compute_trim(trim, time);
+                            actions.push(TimelineAction::TrimClip {
+                                clip_id: clip.id.clone(),
+                                start: new_start,
+                                in_point: new_in,
+                                out_point: new_out,
+                            });
                         }
                         if (start_resp.drag_stopped() || end_resp.drag_stopped())
                             && state
@@ -850,6 +769,89 @@ fn show_tracks(
                         {
                             state.trim = None;
                             actions.push(TimelineAction::FinishTrim(clip.id.clone()));
+                        }
+                    }
+
+                    // Pass 3: motion keyframe diamonds sit ABOVE both clip
+                    // bodies and trim handles so start/end keyframes and
+                    // narrow-clip keyframes can always be clicked or dragged.
+                    for &(_, clip, rect) in &row_clips {
+                        if clip.motion.keyframes.is_empty() {
+                            continue;
+                        }
+                        let motion_duration = clip.duration().max(0.01);
+                        let origin = clip.motion.origin;
+                        for (index, keyframe) in clip.motion.keyframes.iter().enumerate() {
+                            let local_time = keyframe.time - origin;
+                            if local_time < -0.001 || local_time > motion_duration + 0.001 {
+                                continue;
+                            }
+                            let fraction = (local_time / motion_duration).clamp(0.0, 1.0) as f32;
+                            let center = Pos2::new(
+                                rect.left() + fraction * rect.width(),
+                                rect.bottom() - 5.0,
+                            );
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                vec![
+                                    Pos2::new(center.x, center.y - 4.0),
+                                    Pos2::new(center.x + 4.0, center.y),
+                                    Pos2::new(center.x, center.y + 4.0),
+                                    Pos2::new(center.x - 4.0, center.y),
+                                ],
+                                theme::ACCENT,
+                                Stroke::new(1.0_f32, Color32::BLACK),
+                            ));
+                            let marker_resp = ui.interact(
+                                Rect::from_center_size(center, Vec2::splat(11.0)),
+                                ui.id().with(("timeline-keyframe", clip.id.as_str(), index)),
+                                Sense::click_and_drag(),
+                            );
+                            if marker_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if marker_resp.clicked() {
+                                actions.push(TimelineAction::SelectClip(clip.id.clone()));
+                                actions.push(TimelineAction::Seek(clip.start + local_time));
+                            }
+                            if marker_resp.drag_started() {
+                                actions.push(TimelineAction::SelectClip(clip.id.clone()));
+                                state.keyframe = Some(KeyframeDragState {
+                                    clip_id: clip.id.clone(),
+                                    index,
+                                });
+                            }
+                            if marker_resp.dragged()
+                                && let Some(drag) = &state.keyframe
+                                && drag.clip_id == clip.id
+                                && drag.index == index
+                                && let Some(pointer) = ui.ctx().pointer_interact_pos()
+                            {
+                                let fraction =
+                                    ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                let time =
+                                    (fraction as f64 * motion_duration * 100.0).round() / 100.0;
+                                actions.push(TimelineAction::MoveKeyframe {
+                                    clip_id: clip.id.clone(),
+                                    index,
+                                    time,
+                                });
+                            }
+                            if marker_resp.drag_stopped()
+                                && state
+                                    .keyframe
+                                    .as_ref()
+                                    .map(|drag| drag.clip_id == clip.id && drag.index == index)
+                                    .unwrap_or(false)
+                            {
+                                state.keyframe = None;
+                                actions.push(TimelineAction::FinishKeyframe(clip.id.clone()));
+                            }
+                            if marker_resp.secondary_clicked() {
+                                actions.push(TimelineAction::DeleteKeyframe {
+                                    clip_id: clip.id.clone(),
+                                    index,
+                                });
+                            }
                         }
                     }
                 }
@@ -877,7 +879,6 @@ fn show_tracks(
                         Stroke::NONE,
                     ));
                 }
-                let _ = &clip_rects;
             });
     });
 
@@ -908,22 +909,67 @@ fn trim_state(project: &Project, clip: &Clip, edge: TrimEdge) -> TrimDragState {
     }
 }
 
+fn allows_transition(track_kind: TrackKind, clip_index: usize, clip: &Clip) -> bool {
+    track_kind == TrackKind::Video && clip_index > 0 && clip.title.is_none()
+}
+
+fn storyboard_drop_target(
+    rects: &[(String, Rect)],
+    clip_id: &str,
+    dragged_rect: Rect,
+    pointer_x: f32,
+    connector_width: f32,
+) -> (usize, f32) {
+    let mut target = 0usize;
+    let mut insert_x = rects
+        .first()
+        .map(|(_, rect)| rect.left() - connector_width * 0.5)
+        .unwrap_or(dragged_rect.left());
+    for (other_id, other_rect) in rects {
+        if other_id == clip_id {
+            continue;
+        }
+        if pointer_x > other_rect.center().x {
+            target += 1;
+            insert_x = other_rect.right() + connector_width * 0.5;
+        } else if target == 0 {
+            insert_x = other_rect.left() - connector_width * 0.5;
+        }
+    }
+    if target == rects.len().saturating_sub(1)
+        && pointer_x > dragged_rect.center().x
+        && let Some((_, last_rect)) = rects.last()
+    {
+        insert_x = last_rect.right() + connector_width * 0.5;
+    }
+    (target, insert_x)
+}
+
 fn compute_trim(trim: &TrimDragState, time: f64) -> (f64, f64, f64) {
     match trim.edge {
         TrimEdge::End => {
             let mut out = trim.original_in + (time - trim.original_start).max(0.1);
             if let Some(max) = trim.source_max {
-                out = out.min(max);
+                let min_out = (trim.original_in + 0.1).min(max).min(trim.original_out);
+                out = out.clamp(min_out, max);
+            } else {
+                out = out.max(trim.original_in + 0.1);
             }
-            let out = out.max(trim.original_in + 0.1);
             (trim.original_start, trim.original_in, out)
         }
         TrimEdge::Start => {
-            let desired_in = (trim.original_in + (time - trim.original_start))
-                .clamp(0.0, trim.original_out - 0.1);
+            let max_in = (trim.original_out - 0.1).max(0.0);
+            if max_in <= 0.0 {
+                return (
+                    trim.original_start,
+                    trim.original_in.max(0.0),
+                    trim.original_out,
+                );
+            }
+            let desired_in = (trim.original_in + (time - trim.original_start)).clamp(0.0, max_in);
             let start = (trim.original_start + (desired_in - trim.original_in)).max(0.0);
-            let in_point = trim.original_in + (start - trim.original_start);
-            (start, in_point.max(0.0), trim.original_out)
+            let in_point = (trim.original_in + (start - trim.original_start)).clamp(0.0, max_in);
+            (start, in_point, trim.original_out)
         }
     }
 }
@@ -1263,4 +1309,55 @@ fn truncate(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_trim_start_never_panics_when_out_point_is_below_tenth_second() {
+        let trim = TrimDragState {
+            clip_id: "c1".into(),
+            edge: TrimEdge::Start,
+            original_start: 0.0,
+            original_in: 0.0,
+            original_out: 0.09,
+            source_max: Some(4.0),
+        };
+        let (start, in_pt, out_pt) = compute_trim(&trim, 0.02);
+        assert!(start >= 0.0 && in_pt >= 0.0 && in_pt < out_pt);
+    }
+
+    #[test]
+    fn compute_trim_end_never_exceeds_source_max() {
+        let trim = TrimDragState {
+            clip_id: "c1".into(),
+            edge: TrimEdge::End,
+            original_start: 0.0,
+            original_in: 3.92,
+            original_out: 4.0,
+            source_max: Some(4.0),
+        };
+        let (_start, in_pt, out_pt) = compute_trim(&trim, 5.0);
+        assert!(
+            out_pt <= 4.0 + 1e-9,
+            "out_point {out_pt} exceeded source_max"
+        );
+        assert!(out_pt > in_pt);
+    }
+
+    #[test]
+    fn storyboard_drop_target_supports_dragging_right_and_left() {
+        let r0 = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(148.0, 102.0));
+        let r1 = Rect::from_min_size(Pos2::new(182.0, 0.0), Vec2::new(148.0, 102.0));
+        let r2 = Rect::from_min_size(Pos2::new(364.0, 0.0), Vec2::new(148.0, 102.0));
+        let rects = vec![("c0".into(), r0), ("c1".into(), r1), ("c2".into(), r2)];
+        let (target_right, _) = storyboard_drop_target(&rects, "c0", r0, 500.0, 34.0);
+        assert_eq!(target_right, 2);
+        let (target_mid, _) = storyboard_drop_target(&rects, "c0", r0, 340.0, 34.0);
+        assert_eq!(target_mid, 1);
+        let (target_left, _) = storyboard_drop_target(&rects, "c2", r2, 10.0, 34.0);
+        assert_eq!(target_left, 0);
+    }
 }

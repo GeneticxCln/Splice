@@ -163,6 +163,9 @@ pub struct SpliceApp {
     started: Instant,
     frame_count: u64,
     drag_checkpoint: Option<String>,
+    /// Original `(clip_id, in_point, motion)` captured at the start of a trim
+    /// drag so wiggling the start handle never accumulates clamping drift.
+    trim_base: Option<(String, f64, ClipMotion)>,
 }
 
 impl SpliceApp {
@@ -259,6 +262,7 @@ impl SpliceApp {
             started: Instant::now(),
             frame_count: 0,
             drag_checkpoint: None,
+            trim_base: None,
         };
 
         app.open_path = app
@@ -397,10 +401,10 @@ impl SpliceApp {
         self.dirty = true;
         self.refresh_missing();
         self.invalidate_preview();
-        if let Some(id) = &self.selected_clip {
-            if self.project.clip_by_id(id).is_none() {
-                self.selected_clip = None;
-            }
+        if let Some(id) = &self.selected_clip
+            && self.project.clip_by_id(id).is_none()
+        {
+            self.selected_clip = None;
         }
     }
 
@@ -411,6 +415,16 @@ impl SpliceApp {
 
     fn push_undo_snapshot(&mut self, snapshot: Project) {
         self.history.checkpoint(snapshot);
+        self.dirty = true;
+    }
+
+    fn push_undo_discrete(&mut self) {
+        self.history.checkpoint_discrete(self.project.clone());
+        self.dirty = true;
+    }
+
+    fn push_undo_discrete_snapshot(&mut self, snapshot: Project) {
+        self.history.checkpoint_discrete(snapshot);
         self.dirty = true;
     }
 
@@ -445,6 +459,20 @@ impl SpliceApp {
     }
 
     fn open_dialog(&mut self, dialog: Dialog) {
+        // Never allow another non-modal dialog to silently overwrite an
+        // unresolved crash-recovery prompt (which would disable autosaving).
+        if self.recovery_unresolved && matches!(self.dialog, Dialog::Recover(_)) {
+            return;
+        }
+        if !matches!(dialog, Dialog::Voiceover)
+            && let Some(session) = self.voice.take()
+        {
+            session.recorder.cancel();
+        }
+        self.pick_rx = None;
+        if !matches!(dialog, Dialog::SaveAs) {
+            self.after_save = None;
+        }
         self.dialog_error = None;
         self.automovie_error = None;
         self.title_error = None;
@@ -501,9 +529,15 @@ impl SpliceApp {
     }
 
     fn close_dialog(&mut self) {
-        if let Some(session) = self.voice.take() {
-            let _ = session.recorder.stop();
+        // Crash recovery requires an explicit Recover or Discard choice so
+        // autosave cannot be silently disabled for the rest of the session.
+        if self.recovery_unresolved && matches!(self.dialog, Dialog::Recover(_)) {
+            return;
         }
+        if let Some(session) = self.voice.take() {
+            session.recorder.cancel();
+        }
+        self.pick_rx = None;
         self.dialog = Dialog::None;
         self.dialog_error = None;
         self.automovie_error = None;
@@ -552,10 +586,10 @@ impl SpliceApp {
             return;
         }
         self.last_autosave = Instant::now();
-        if let Some(path) = self.project_path.clone() {
-            if let Err(error) = autosave::write_autosave(&path, &self.project, &self.project_dir) {
-                self.set_status(format!("Autosave failed — {error:#}"), true);
-            }
+        if let Some(path) = self.project_path.clone()
+            && let Err(error) = autosave::write_autosave(&path, &self.project, &self.project_dir)
+        {
+            self.set_status(format!("Autosave failed — {error:#}"), true);
         }
     }
 
@@ -564,7 +598,11 @@ impl SpliceApp {
             Ok(loaded) => {
                 self.push_undo();
                 self.project = loaded.project;
+                self.export_preset = ExportPreset::matching(&self.project.settings);
+                self.title_draft = Title::opening_for(&self.project.name, &self.project.settings);
                 self.selected_clip = None;
+                self.trim_base = None;
+                self.drag_checkpoint = None;
                 self.dialog = Dialog::None;
                 self.recovery_unresolved = false;
                 self.mark_edited();
@@ -621,6 +659,7 @@ impl SpliceApp {
                         .unwrap_or_else(|_| PathBuf::from("."))
                         .join(&destination)
                 };
+                let previous_path = self.project_path.clone();
                 self.project_path = Some(absolute.clone());
                 self.project_dir = absolute
                     .parent()
@@ -628,9 +667,15 @@ impl SpliceApp {
                     .unwrap_or_else(|| self.project_dir.clone());
                 self.save_path = absolute.display().to_string();
                 self.open_path = absolute.display().to_string();
+                self.import_path = self.project_dir.display().to_string();
                 self.dirty = false;
                 self.history.break_coalescing();
                 autosave::clear(&absolute);
+                if let Some(previous) = previous_path
+                    && previous != absolute
+                {
+                    autosave::clear(&previous);
+                }
                 self.recovery_unresolved = false;
                 self.refresh_missing();
                 self.set_status(format!("Saved project · {}", absolute.display()), false);
@@ -650,7 +695,13 @@ impl SpliceApp {
     fn open_project(&mut self, path: &Path) {
         match load_project(path) {
             Ok(loaded) => {
+                if let Some(session) = self.voice.take() {
+                    session.recorder.cancel();
+                }
+                self.pick_rx = None;
+                self.after_save = None;
                 self.import_rx = None;
+                self.trim_base = None;
                 self.project = loaded.project;
                 self.export_preset = ExportPreset::matching(&self.project.settings);
                 self.title_draft = Title::opening_for(&self.project.name, &self.project.settings);
@@ -685,6 +736,8 @@ impl SpliceApp {
                 );
                 self.dialog = Dialog::None;
                 self.dialog_error = None;
+                self.title_error = None;
+                self.automovie_error = None;
                 self.check_recovery();
             }
             Err(error) => {
@@ -703,7 +756,14 @@ impl SpliceApp {
     }
 
     fn reset_project(&mut self, project: Project, status: &str) {
+        if let Some(session) = self.voice.take() {
+            session.recorder.cancel();
+        }
+        self.pick_rx = None;
+        self.after_save = None;
         self.import_rx = None;
+        self.trim_base = None;
+        self.recovery_unresolved = false;
         self.project = project;
         self.project_path = None;
         self.project_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -714,28 +774,38 @@ impl SpliceApp {
         self.drag_checkpoint = None;
         self.export_preset = ExportPreset::matching(&self.project.settings);
         self.save_path = self.suggested_save_path();
+        self.open_path.clear();
         self.import_path = self.project_dir.display().to_string();
         self.refresh_missing();
         self.invalidate_preview();
         self.title_draft = Title::opening_for(&self.project.name, &self.project.settings);
         self.set_status(status, false);
         self.dialog = Dialog::None;
+        self.dialog_error = None;
+        self.title_error = None;
+        self.automovie_error = None;
     }
 
     fn import_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
-        if let Some(splice) = paths.iter().find(|path| {
+        let is_splice = |path: &PathBuf| {
             path.extension()
                 .and_then(|extension| extension.to_str())
                 .map(|extension| extension.eq_ignore_ascii_case("splice"))
                 .unwrap_or(false)
-        }) {
-            let splice = splice.clone();
-            self.request(ctx, PendingAction::Open(splice));
+        };
+        if paths.len() == 1 && is_splice(&paths[0]) {
+            self.request(ctx, PendingAction::Open(paths[0].clone()));
             return;
         }
+        let media_paths: Vec<PathBuf> = paths.into_iter().filter(|p| !is_splice(p)).collect();
+        if media_paths.is_empty() {
+            self.set_status("Drop a single .splice file to open a project", true);
+            return;
+        }
+        let paths = media_paths;
         let Some(tools) = self.tools.clone() else {
             self.set_status("ffprobe is required to import media", true);
             return;
@@ -929,10 +999,10 @@ impl SpliceApp {
             }
             Placement::Music => {
                 let result = edit::add_asset_to_timeline(&mut self.project, &asset);
-                if let Ok(Some(id)) = &result {
-                    if let Some((_, clip)) = self.project.clip_by_id_mut(id) {
-                        clip.start = playhead.max(0.0);
-                    }
+                if let Ok(Some(id)) = &result
+                    && let Some((_, clip)) = self.project.clip_by_id_mut(id)
+                {
+                    clip.start = playhead.max(0.0);
                 }
                 result
             }
@@ -943,12 +1013,12 @@ impl SpliceApp {
         match result {
             Ok(id) => {
                 self.push_undo_snapshot(snapshot);
-                if let Some(id) = id {
-                    if let Some((_, clip)) = self.project.clip_by_id(&id) {
-                        let start = clip.start;
-                        self.selected_clip = Some(id.clone());
-                        self.seek_to(start);
-                    }
+                if let Some(id) = id
+                    && let Some((_, clip)) = self.project.clip_by_id(&id)
+                {
+                    let start = clip.start;
+                    self.selected_clip = Some(id.clone());
+                    self.seek_to(start);
                 }
                 self.selected_media = Some(asset_id.to_string());
                 self.mark_edited();
@@ -978,7 +1048,7 @@ impl SpliceApp {
         let title = self.title_draft.clone();
         let duration = self.title_duration.clamp(0.5, 60.0);
         let start = self.playhead();
-        self.push_undo();
+        self.push_undo_discrete();
         let id = edit::add_title_clip(&mut self.project, title, start, duration);
         self.selected_clip = Some(id);
         self.mark_edited();
@@ -993,7 +1063,7 @@ impl SpliceApp {
         };
         let snapshot = self.project.clone();
         if edit::delete_clip(&mut self.project, &id) {
-            self.push_undo_snapshot(snapshot);
+            self.push_undo_discrete_snapshot(snapshot);
             self.selected_clip = None;
             self.mark_edited();
             self.set_status("Clip deleted", false);
@@ -1007,7 +1077,7 @@ impl SpliceApp {
         let snapshot = self.project.clone();
         match edit::duplicate_clip(&mut self.project, &id) {
             Ok(new_id) => {
-                self.push_undo_snapshot(snapshot);
+                self.push_undo_discrete_snapshot(snapshot);
                 self.selected_clip = new_id;
                 self.mark_edited();
                 self.set_status("Clip duplicated", false);
@@ -1024,7 +1094,7 @@ impl SpliceApp {
         let snapshot = self.project.clone();
         match edit::split_clip(&mut self.project, &id, at) {
             Ok(new_id) => {
-                self.push_undo_snapshot(snapshot);
+                self.push_undo_discrete_snapshot(snapshot);
                 self.selected_clip = new_id;
                 self.mark_edited();
                 self.set_status(format!("Split at {}", theme::format_time(at)), false);
@@ -1074,19 +1144,28 @@ impl SpliceApp {
                 if self.drag_checkpoint.as_deref() != Some(clip_id.as_str()) {
                     self.push_undo();
                     self.drag_checkpoint = Some(clip_id.clone());
+                    if let Some((_, clip)) = self.project.clip_by_id(&clip_id) {
+                        self.trim_base =
+                            Some((clip_id.clone(), clip.in_point, clip.motion.clone()));
+                    }
                 }
                 if let Some((_, clip)) = self.project.clip_by_id_mut(&clip_id) {
-                    let old_in = clip.in_point;
                     let old_duration = clip.duration();
                     clip.start = start.max(0.0);
                     clip.in_point = in_point.max(0.0);
                     clip.out_point = out_point.max(clip.in_point + 0.05);
                     let new_duration = clip.duration();
-                    let delta = clip.in_point - old_in;
-                    if delta.abs() > 0.0001 {
-                        clip.motion = clip.motion.trim_start(delta, new_duration);
-                    } else if (new_duration - old_duration).abs() > 0.0001 {
-                        clip.motion = clip.motion.trim_end(new_duration);
+                    if let Some((base_id, base_in, base_motion)) = &self.trim_base
+                        && base_id == &clip_id
+                    {
+                        let delta = clip.in_point - base_in;
+                        if delta.abs() > 0.0001 {
+                            clip.motion = base_motion.trim_start(delta, new_duration);
+                        } else if (new_duration - old_duration).abs() > 0.0001 {
+                            clip.motion = base_motion.trim_end(new_duration);
+                        } else {
+                            clip.motion = base_motion.clone();
+                        }
                     }
                 }
                 self.dirty = true;
@@ -1120,20 +1199,30 @@ impl SpliceApp {
                 self.mark_edited();
             }
             TimelineAction::DeleteKeyframe { clip_id, index } => {
-                self.push_undo();
-                if let Some((_, clip)) = self.project.clip_by_id_mut(&clip_id) {
-                    if index < clip.motion.keyframes.len() {
-                        clip.motion.keyframes.remove(index);
-                    }
+                let snapshot = self.project.clone();
+                let mut removed = false;
+                if let Some((_, clip)) = self.project.clip_by_id_mut(&clip_id)
+                    && index < clip.motion.keyframes.len()
+                {
+                    clip.motion.keyframes.remove(index);
+                    clip.motion.reset_if_empty();
+                    removed = true;
                 }
-                self.mark_edited();
-                self.set_status("Motion keyframe deleted", false);
+                if removed {
+                    self.push_undo_discrete_snapshot(snapshot);
+                    self.mark_edited();
+                    self.set_status("Motion keyframe deleted", false);
+                }
             }
             TimelineAction::FinishTrim(clip_id) => {
                 self.drag_checkpoint = None;
+                self.trim_base = None;
                 self.history.break_coalescing();
                 if edit::clip_track_kind(&self.project, &clip_id) == Some(TrackKind::Video) {
-                    edit::sort_and_reflow_primary(&mut self.project);
+                    // Preserve explicit clip ordering during trims instead of
+                    // sorting by start (which could swap clips across a
+                    // transition overlap).
+                    edit::reflow_primary_ordered(&mut self.project);
                 }
                 self.mark_edited();
             }
@@ -1141,10 +1230,17 @@ impl SpliceApp {
                 clip_id,
                 target_index,
             } => {
-                self.push_undo();
-                if edit::move_primary_clip_to_index(&mut self.project, &clip_id, target_index) {
-                    self.selected_clip = Some(clip_id);
-                    self.mark_edited();
+                let current_index = self
+                    .project
+                    .primary_video_track()
+                    .and_then(|track| track.clips.iter().position(|c| c.id == clip_id));
+                if current_index.is_some() && current_index != Some(target_index) {
+                    let snapshot = self.project.clone();
+                    if edit::move_primary_clip_to_index(&mut self.project, &clip_id, target_index) {
+                        self.push_undo_discrete_snapshot(snapshot);
+                        self.selected_clip = Some(clip_id);
+                        self.mark_edited();
+                    }
                 }
             }
             TimelineAction::Command(command) => self.handle_timeline_command(command),
@@ -1159,7 +1255,7 @@ impl SpliceApp {
                 let snapshot = self.project.clone();
                 match edit::split_clip(&mut self.project, &id, at) {
                     Ok(new_id) => {
-                        self.push_undo_snapshot(snapshot);
+                        self.push_undo_discrete_snapshot(snapshot);
                         self.selected_clip = new_id;
                         self.mark_edited();
                     }
@@ -1170,7 +1266,7 @@ impl SpliceApp {
                 let snapshot = self.project.clone();
                 match edit::duplicate_clip(&mut self.project, &id) {
                     Ok(new_id) => {
-                        self.push_undo_snapshot(snapshot);
+                        self.push_undo_discrete_snapshot(snapshot);
                         self.selected_clip = new_id;
                         self.mark_edited();
                     }
@@ -1180,7 +1276,7 @@ impl SpliceApp {
             TimelineCommand::Delete(id) => {
                 let snapshot = self.project.clone();
                 if edit::delete_clip(&mut self.project, &id) {
-                    self.push_undo_snapshot(snapshot);
+                    self.push_undo_discrete_snapshot(snapshot);
                     if self.selected_clip.as_deref() == Some(id.as_str()) {
                         self.selected_clip = None;
                     }
@@ -1189,27 +1285,53 @@ impl SpliceApp {
                 }
             }
             TimelineCommand::MoveLeft(id) => {
-                self.push_undo();
+                let snapshot = self.project.clone();
                 if edit::move_primary_clip_by(&mut self.project, &id, -1) {
+                    self.push_undo_discrete_snapshot(snapshot);
                     self.mark_edited();
                 }
             }
             TimelineCommand::MoveRight(id) => {
-                self.push_undo();
+                let snapshot = self.project.clone();
                 if edit::move_primary_clip_by(&mut self.project, &id, 1) {
+                    self.push_undo_discrete_snapshot(snapshot);
                     self.mark_edited();
                 }
             }
             TimelineCommand::RemoveTransition(id) => {
-                self.push_undo();
+                let has_transition = self
+                    .project
+                    .clip_by_id(&id)
+                    .map(|(_, clip)| clip.transition.is_some())
+                    .unwrap_or(false);
+                if !has_transition {
+                    return;
+                }
+                let snapshot = self.project.clone();
                 if let Some((_, clip)) = self.project.clip_by_id_mut(&id) {
                     clip.transition = None;
                 }
                 edit::reflow_primary_ordered(&mut self.project);
+                self.push_undo_discrete_snapshot(snapshot);
                 self.mark_edited();
             }
             TimelineCommand::SetTransition(id, kind) => {
-                self.push_undo();
+                let allowed = self
+                    .project
+                    .primary_video_track()
+                    .and_then(|track| {
+                        track
+                            .clips
+                            .iter()
+                            .enumerate()
+                            .find(|(_, clip)| clip.id == id)
+                            .map(|(index, clip)| index > 0 && clip.title.is_none())
+                    })
+                    .unwrap_or(false);
+                if !allowed {
+                    return;
+                }
+                let snapshot = self.project.clone();
                 if let Some((_, clip)) = self.project.clip_by_id_mut(&id) {
                     clip.transition = Some(Transition {
                         kind,
@@ -1217,6 +1339,7 @@ impl SpliceApp {
                     });
                 }
                 edit::reflow_primary_ordered(&mut self.project);
+                self.push_undo_discrete_snapshot(snapshot);
                 self.mark_edited();
                 self.set_status(
                     format!("Transition set to {}", catalog::transition_name(kind)),
@@ -1256,14 +1379,16 @@ fn sanitize_file_stem(name: &str) -> String {
 
 pub fn parse_hex_color(value: &str) -> Color32 {
     let hex = value.trim().trim_start_matches('#');
-    if hex.len() >= 6 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&hex[0..2], 16),
-            u8::from_str_radix(&hex[2..4], 16),
-            u8::from_str_radix(&hex[4..6], 16),
-        ) {
-            return Color32::from_rgb(r, g, b);
-        }
+    if let Some(bytes) = hex.as_bytes().get(..6)
+        && bytes.iter().all(u8::is_ascii_hexdigit)
+        && let Ok(prefix) = std::str::from_utf8(bytes)
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&prefix[0..2], 16),
+            u8::from_str_radix(&prefix[2..4], 16),
+            u8::from_str_radix(&prefix[4..6], 16),
+        )
+    {
+        return Color32::from_rgb(r, g, b);
     }
     Color32::from_rgb(245, 242, 234)
 }
@@ -1281,7 +1406,7 @@ impl eframe::App for SpliceApp {
             let _ = rx.recv_timeout(Duration::from_secs(5));
         }
         if let Some(session) = self.voice.take() {
-            let _ = session.recorder.stop();
+            session.recorder.cancel();
         }
     }
 
@@ -1471,11 +1596,11 @@ impl SpliceApp {
     fn request_repaints(&mut self, ctx: &egui::Context) {
         let mut needs_repaint = false;
         let duration = self.duration();
-        if duration > 0.05 {
-            if let Some(preview) = &self.preview {
-                needs_repaint |=
-                    preview.is_rendering() || preview.playing || preview.finish_render_hint();
-            }
+        if duration > 0.05
+            && let Some(preview) = &self.preview
+        {
+            needs_repaint |=
+                preview.is_rendering() || preview.playing || preview.finish_render_hint();
         }
         needs_repaint |= self.export_rx.is_some() || self.import_rx.is_some();
         needs_repaint |= self.pick_rx.is_some();
@@ -1495,6 +1620,7 @@ impl SpliceApp {
                 && !self.screenshot_saved
                 && self.started.elapsed() > Duration::from_secs(45)
             {
+                self.screenshot_saved = true;
                 eprintln!("SCREENSHOT_FAILED timeout waiting for the framebuffer capture");
                 if self.exit_after_screenshot {
                     std::process::exit(1);
@@ -1549,6 +1675,7 @@ impl SpliceApp {
                 self.screenshot_saved = true;
                 println!("SCREENSHOT_OK {} {}x{}", path.display(), width, height);
                 if self.exit_after_screenshot {
+                    self.close_confirmed = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }

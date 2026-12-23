@@ -67,5 +67,10 @@ sed -e "s/^pkgver=.*/pkgver=$version/" \
 packaging/arch/mksrcinfo.sh "$out/PKGBUILD" > "$out/splice-editor.SRCINFO"
 
 echo "== checksums =="
-(cd "$out" && sha256sum -- $(ls -1 | grep -v '^SHA256SUMS$') > SHA256SUMS)
+(
+    cd "$out"
+    rm -f SHA256SUMS
+    mapfile -t release_files < <(find . -maxdepth 1 -type f -printf '%f\n' | sort)
+    sha256sum -- "${release_files[@]}" > SHA256SUMS
+)
 ls -la "$out"

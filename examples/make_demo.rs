@@ -214,7 +214,7 @@ fn main() -> Result<()> {
 
     let duration = project.timeline_duration();
     let mut score = default_clip_for(&music, 0.0);
-    score.out_point = duration;
+    score.out_point = duration.min(music.duration).max(0.25);
     score.audio = AudioParams {
         volume: 0.55,
         fade_in: 1.0,

@@ -61,12 +61,14 @@ jobs:
           # The tag and its branch commit are pushed together, so CI may still
           # be running: wait for it instead of publishing untested code.
           for attempt in $(seq 1 60); do
-            result="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs" \
-              --jq '[.check_runs[] | select(.name == "test")]
+            result="$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
+              | jq -rs '[.[].check_runs[] | select(.name == "test" and .app.slug == "github-actions")]
                     | if length == 0 then "missing"
-                      elif all(.status == "completed") then
-                        (if all(.conclusion == "success") then "success" else "failure" end)
-                      else "pending" end')"
+                      else (max_by(.id)
+                        | if .status != "completed" then "pending"
+                          elif .conclusion == "success" then "success"
+                          else "failure" end)
+                      end')"
             echo "CI result for $GITHUB_SHA: $result (attempt $attempt)"
             case "$result" in
               success) exit 0 ;;

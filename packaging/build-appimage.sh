@@ -17,11 +17,12 @@ rm -rf "$appdir"
 mkdir -p "$appdir/usr/bin" \
          "$appdir/usr/share/applications" \
          "$appdir/usr/share/icons/hicolor/scalable/apps" \
-         "$appdir/usr/share/metainfo"
+         "$appdir/usr/share/mime/packages"
 
 install -m755 "$binary" "$appdir/usr/bin/splice"
 install -m644 "$here/splice.desktop" "$appdir/usr/share/applications/splice.desktop"
 install -m644 "$here/splice.svg" "$appdir/usr/share/icons/hicolor/scalable/apps/splice.svg"
+install -m644 "$here/splice-project.xml" "$appdir/usr/share/mime/packages/splice-project.xml"
 # appimagetool looks for these two at the AppDir root.
 install -m644 "$here/splice.desktop" "$appdir/splice.desktop"
 install -m644 "$here/splice.svg" "$appdir/splice.svg"

@@ -13,11 +13,28 @@ pub const AUTOSAVE_INTERVAL_SECS: u64 = 30;
 /// project's folder so relative media paths stay valid, and it keeps the
 /// `.splice` extension so the normal loader can read it.
 pub fn autosave_path(project_path: &Path) -> PathBuf {
-    let stem = project_path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("project");
-    project_path.with_file_name(format!(".{stem}.autosave.splice"))
+    let ext = project_path.extension().and_then(|ext| ext.to_str());
+    let base = match (project_path.file_stem().and_then(|stem| stem.to_str()), ext) {
+        (Some(stem), Some("splice")) => stem.to_string(),
+        (Some(stem), Some(other_ext)) => format!("{stem}.{other_ext}"),
+        (Some(stem), None) => stem.to_string(),
+        (None, _) => {
+            // Non-UTF-8 filename: derive a collision-resistant hex key from raw
+            // filename bytes so two distinct non-UTF-8 files never collide.
+            use std::os::unix::ffi::OsStrExt;
+            let raw = project_path
+                .file_name()
+                .map(OsStrExt::as_bytes)
+                .unwrap_or(b"project");
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for byte in raw {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            format!("project-{hash:016x}")
+        }
+    };
+    project_path.with_file_name(format!(".{base}.autosave.splice"))
 }
 
 /// Writes the working copy next to the project through the same atomic save
@@ -27,14 +44,23 @@ pub fn write_autosave(project_path: &Path, project: &Project, project_dir: &Path
     save_project(&autosave_path(project_path), &mut copy, Some(project_dir))
 }
 
-/// The autosave file, if one exists that is newer than the project file: the
-/// signature of a session that ended without saving its last edits.
+/// The autosave file, if one exists that is newer than the project file and
+/// appears readable: the signature of a session that ended without saving its
+/// last edits.
 pub fn pending_recovery(project_path: &Path) -> Option<PathBuf> {
     let autosave = autosave_path(project_path);
     let autosave_time = modified(&autosave)?;
     match modified(project_path) {
         Some(project_time) if project_time >= autosave_time => None,
-        _ => Some(autosave),
+        _ => {
+            // Ignore empty/corrupt autosaves so they never lock out recovery or
+            // disable future autosaving.
+            if crate::project_io::load_project(&autosave).is_ok() {
+                Some(autosave)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -81,5 +107,13 @@ mod tests {
 
         clear(&project_path);
         assert!(!autosave_path(&project_path).exists());
+    }
+
+    #[test]
+    fn autosave_paths_do_not_collide_on_case_variant_extensions() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lower = dir.path().join("movie.splice");
+        let upper = dir.path().join("movie.SPLICE");
+        assert_ne!(autosave_path(&lower), autosave_path(&upper));
     }
 }

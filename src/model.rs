@@ -764,9 +764,26 @@ impl Project {
 
     pub fn add_title(&mut self, title: Title, start: f64, duration: f64) -> String {
         let id = new_id("title");
+        let name = title
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("Title")
+            .to_string();
+        let start = if start.is_finite() {
+            start.max(0.0)
+        } else {
+            0.0
+        };
+        let duration = if duration.is_finite() {
+            duration.max(0.25)
+        } else {
+            3.0
+        };
         let clip = Clip {
             id: id.clone(),
-            name: title.text.lines().next().unwrap_or("Title").to_string(),
+            name,
             media_id: None,
             start,
             in_point: 0.0,
@@ -778,7 +795,16 @@ impl Project {
             motion: ClipMotion::default(),
             placement: None,
         };
-        let track = self.overlay_track_mut().expect("overlay track");
+        if self.overlay_track_mut().is_none() {
+            self.tracks.push(Track {
+                id: "track-overlay-1".to_string(),
+                name: "Overlay".to_string(),
+                kind: TrackKind::Overlay,
+                muted: false,
+                clips: Vec::new(),
+            });
+        }
+        let track = self.overlay_track_mut().expect("overlay track ensured");
         track.clips.push(clip);
         id
     }
@@ -786,29 +812,11 @@ impl Project {
     /// Recomputes sequential start positions on the primary video track while
     /// honoring overlap introduced by transitions.
     pub fn reflow_primary(&mut self) {
-        let Some(track) = self.primary_video_track_mut() else {
-            return;
-        };
-        track.clips.sort_by(|a, b| a.start.total_cmp(&b.start));
-        let mut cursor = 0.0_f64;
-        for (index, clip) in track.clips.iter_mut().enumerate() {
-            let overlap = clip
-                .transition
-                .as_ref()
-                .map(|transition| transition.duration.max(0.0))
-                .unwrap_or(0.0);
-            if index == 0 {
-                clip.start = 0.0;
-            } else {
-                let overlap = overlap.min(cursor * 0.5).min(clip.duration() * 0.5);
-                clip.start = (cursor - overlap).max(0.0);
-            }
-            cursor = clip.start + clip.duration();
-        }
+        crate::edit::sort_and_reflow_primary(self);
     }
 
     pub fn unique_name(&self, base: &str) -> String {
-        if !self.name.trim().is_empty() {
+        if !base.trim().is_empty() {
             base.to_string()
         } else {
             "Untitled".to_string()
@@ -891,10 +899,14 @@ pub fn resolve_media_path(project_dir: &Path, asset: &MediaAsset) -> PathBuf {
 /// keeps its absolute path as a fallback.
 pub fn stored_media_path(project_dir: &Path, absolute: &Path) -> String {
     if let Ok(relative) = absolute.strip_prefix(project_dir) {
-        relative.to_string_lossy().replace('\\', "/")
-    } else {
-        absolute.to_string_lossy().replace('\\', "/")
+        return relative.to_string_lossy().into_owned();
     }
+    if let Ok(canonical_dir) = std::fs::canonicalize(project_dir)
+        && let Ok(relative) = absolute.strip_prefix(&canonical_dir)
+    {
+        return relative.to_string_lossy().into_owned();
+    }
+    absolute.to_string_lossy().into_owned()
 }
 
 pub fn default_clip_for(asset: &MediaAsset, start: f64) -> Clip {

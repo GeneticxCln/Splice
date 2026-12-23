@@ -30,11 +30,30 @@ done
 
 mkdir -p "$MEDIA_DIR" "$(dirname "$PROJECT")" "$(dirname "$OUTPUT")" "$(dirname "$GIF")" "$(dirname "$SCREENSHOT")"
 
+FONT_FILE=""
+for candidate in \
+    /usr/share/fonts/TTF/DejaVuSans-Bold.ttf \
+    /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
+    /usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf \
+    /usr/share/fonts/dejavu/DejaVuSans-Bold.ttf; do
+    if [ -f "$candidate" ]; then
+        FONT_FILE="$candidate"
+        break
+    fi
+done
+if [ -z "$FONT_FILE" ] && command -v fc-match >/dev/null 2>&1; then
+    FONT_FILE="$(fc-match -f '%{file}\n' 'DejaVu Sans:bold' 2>/dev/null | head -n1 || true)"
+fi
+if [ -z "$FONT_FILE" ] || [ ! -f "$FONT_FILE" ]; then
+    echo "demo: DejaVuSans-Bold.ttf was not found; install DejaVu fonts" >&2
+    exit 1
+fi
+
 echo "== generating local fixtures in $MEDIA_DIR =="
 ffmpeg -hide_banner -loglevel error -y \
     -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=6" \
     -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=6" \
-    -vf "drawtext=fontfile=/usr/share/fonts/TTF/DejaVuSans-Bold.ttf:text='SPLICE DEMO':fontcolor=white:fontsize=72:x=(w-text_w)/2:y=h-150:box=1:boxcolor=black@0.45:boxborderw=24" \
+    -vf "drawtext=fontfile=${FONT_FILE}:text='SPLICE DEMO':fontcolor=white:fontsize=72:x=(w-text_w)/2:y=h-150:box=1:boxcolor=black@0.45:boxborderw=24" \
     -af "volume=0.35,aformat=channel_layouts=stereo" \
     -c:v libx264 -preset veryfast -crf 22 -pix_fmt yuv420p \
     -c:a aac -b:a 192k -shortest "$MEDIA_DIR/clip-a.mp4"

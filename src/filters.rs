@@ -16,16 +16,20 @@ pub fn push_effect(
     let param = |key: &str, fallback: f64| effect.params.get(key).copied().unwrap_or(fallback);
     match effect.kind {
         EffectKind::Brightness => {
-            let _ = write!(chain, ",eq=brightness={:.4}", param("brightness", 0.08));
+            let value = param("brightness", 0.08).clamp(-1.0, 1.0);
+            let _ = write!(chain, ",eq=brightness={value:.4}");
         }
         EffectKind::Contrast => {
-            let _ = write!(chain, ",eq=contrast={:.4}", param("contrast", 1.18));
+            let value = param("contrast", 1.18).clamp(-2.0, 2.0);
+            let _ = write!(chain, ",eq=contrast={value:.4}");
         }
         EffectKind::Saturation => {
-            let _ = write!(chain, ",eq=saturation={:.4}", param("saturation", 1.25));
+            let value = param("saturation", 1.25).clamp(0.0, 3.0);
+            let _ = write!(chain, ",eq=saturation={value:.4}");
         }
         EffectKind::HueRotate => {
-            let _ = write!(chain, ",hue=h={:.3}", param("degrees", 18.0));
+            let value = param("degrees", 18.0).clamp(-180.0, 180.0);
+            let _ = write!(chain, ",hue=h={value:.3}");
         }
         EffectKind::Monochrome => {
             let amount = param("amount", 1.0).clamp(0.0, 1.0);
@@ -87,9 +91,12 @@ pub fn push_effect(
         EffectKind::Invert => {
             let amount = param("amount", 1.0).clamp(0.0, 1.0);
             let coefficient = 1.0 - 2.0 * amount;
+            // colorchannelmixer's ra/ga/ba terms require an alpha plane;
+            // without format=rgba, non-alpha inputs ignore them and clamp
+            // negative RGB values to solid black.
             let _ = write!(
                 chain,
-                ",colorchannelmixer=rr={coefficient:.4}:gg={coefficient:.4}:bb={coefficient:.4}:ra={amount:.4}:ga={amount:.4}:ba={amount:.4}"
+                ",format=rgba,colorchannelmixer=rr={coefficient:.4}:gg={coefficient:.4}:bb={coefficient:.4}:ra={amount:.4}:ga={amount:.4}:ba={amount:.4}"
             );
         }
         EffectKind::EdgeDetect => {
@@ -253,11 +260,57 @@ pub fn frame_filter(width: u32, height: u32, framing: Framing, background: &str)
     }
 }
 
+/// Framing filter for Overlay tracks that preserves source alpha and pads
+/// letterbox/pillarbox space with transparent pixels instead of opaque color.
+pub fn overlay_frame_filter(width: u32, height: u32, framing: Framing) -> String {
+    match framing {
+        Framing::Fit => format!(
+            "format=rgba,scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0.0"
+        ),
+        Framing::Fill => format!(
+            "format=rgba,scale={width}:{height}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={width}:{height}"
+        ),
+    }
+}
+
 pub fn ffmpeg_color(hex: &str) -> String {
     let clean = hex.trim().trim_start_matches('#');
     if clean.len() == 6 && clean.chars().all(|character| character.is_ascii_hexdigit()) {
         format!("0x{clean}")
     } else {
         "0x101318".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn invert_enables_rgba_and_eq_params_are_clamped() {
+        let invert = EffectInstance {
+            id: "fx1".into(),
+            kind: EffectKind::Invert,
+            params: BTreeMap::from([("amount".into(), 1.0)]),
+        };
+        let mut chain = String::new();
+        push_effect(&mut chain, &invert, 2.0, 640, 360);
+        assert!(
+            chain.contains("format=rgba,colorchannelmixer="),
+            "Invert must convert to rgba so ra/ga/ba work: {chain}"
+        );
+
+        let bright = EffectInstance {
+            id: "fx2".into(),
+            kind: EffectKind::Brightness,
+            params: BTreeMap::from([("brightness".into(), 99.0)]),
+        };
+        let mut bchain = String::new();
+        push_effect(&mut bchain, &bright, 2.0, 640, 360);
+        assert!(
+            bchain.contains("eq=brightness=1.0000"),
+            "brightness must be clamped to [-1, 1]: {bchain}"
+        );
     }
 }

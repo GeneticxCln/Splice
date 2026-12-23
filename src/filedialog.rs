@@ -53,8 +53,15 @@ fn program(backend: Backend) -> &'static str {
 }
 
 fn on_path(binary: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path).any(|directory| directory.join(binary).is_file())
+    std::env::split_paths(&path).any(|directory| {
+        let candidate = directory.join(binary);
+        candidate.is_file()
+            && std::fs::metadata(&candidate)
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    })
 }
 
 /// Builds the chooser command line. Kept free of side effects so the exact
@@ -81,7 +88,12 @@ pub fn command(backend: Backend, request: &Request) -> Command {
         }
         Backend::Kdialog => {
             command.args(["--title", &request.title]);
-            let start = start_argument(&request.start);
+            let mut start = start_argument(&request.start);
+            // Guard against kdialog's QCommandLineParser interpreting a relative
+            // filename starting with `-` as a CLI option flag.
+            if start.starts_with('-') {
+                start = format!("./{start}");
+            }
             let filter = request
                 .filters
                 .first()
@@ -118,13 +130,24 @@ fn start_argument(start: &Path) -> String {
     }
 }
 
-/// One chosen path per non-empty line.
+/// One chosen path per non-empty line, preserving trailing spaces in filenames.
 pub fn parse_output(stdout: &str) -> Vec<PathBuf> {
     stdout
-        .lines()
-        .map(str::trim_end)
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
+        .collect()
+}
+
+fn parse_output_bytes(stdout: &[u8]) -> Vec<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    stdout
+        .split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(|line| PathBuf::from(OsStr::from_bytes(line)))
         .collect()
 }
 
@@ -137,7 +160,7 @@ pub fn pick(backend: Backend, request: &Request) -> Result<Vec<PathBuf>> {
         .output()
         .with_context(|| format!("could not start {}", program(backend)))?;
     if output.status.success() {
-        return Ok(parse_output(&String::from_utf8_lossy(&output.stdout)));
+        return Ok(parse_output_bytes(&output.stdout));
     }
     if output.status.code() == Some(1) {
         return Ok(Vec::new());
@@ -228,5 +251,26 @@ mod tests {
             ]
         );
         assert!(parse_output("").is_empty());
+    }
+
+    #[test]
+    fn kdialog_guards_relative_leading_dash_paths() {
+        let mut req = request(Mode::Open);
+        req.start = PathBuf::from("-draft.splice");
+        let kargs = args(&command(Backend::Kdialog, &req));
+        let path_arg = &kargs[3];
+        assert!(
+            !path_arg.starts_with('-'),
+            "kdialog path argument must not start with '-': {path_arg}"
+        );
+    }
+
+    #[test]
+    fn parse_output_preserves_trailing_spaces_in_filenames() {
+        let paths = parse_output("/tmp/take 1 \n/tmp/take 2\r\n");
+        assert_eq!(
+            paths,
+            [PathBuf::from("/tmp/take 1 "), PathBuf::from("/tmp/take 2")]
+        );
     }
 }

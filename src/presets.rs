@@ -54,7 +54,15 @@ impl ExportPreset {
 
     pub fn matching(settings: &Settings) -> Self {
         if settings.is_short() {
-            ExportPreset::PShorts1080p
+            if settings.height <= 1280 {
+                ExportPreset::PShorts720p
+            } else {
+                ExportPreset::PShorts1080p
+            }
+        } else if settings.height <= 480 {
+            ExportPreset::P480p
+        } else if settings.height <= 720 {
+            ExportPreset::P720p
         } else {
             ExportPreset::P1080p
         }
@@ -78,5 +86,26 @@ impl ExportPreset {
             ExportPreset::PShorts1080p => "4.1",
             ExportPreset::PShorts720p => "3.2",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_respects_720p_and_480p_resolutions() {
+        let mut s = Settings {
+            width: 1280,
+            height: 720,
+            ..Settings::default()
+        };
+        assert_eq!(ExportPreset::matching(&s), ExportPreset::P720p);
+        s.width = 854;
+        s.height = 480;
+        assert_eq!(ExportPreset::matching(&s), ExportPreset::P480p);
+        s.width = 720;
+        s.height = 1280;
+        assert_eq!(ExportPreset::matching(&s), ExportPreset::PShorts720p);
     }
 }

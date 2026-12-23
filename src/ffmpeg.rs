@@ -143,8 +143,9 @@ impl Toolchain {
                 "-show_streams",
                 "-protocol_whitelist",
                 "file",
+                "-i",
             ])
-            .arg(path)
+            .arg(local_input_arg(path))
             .output()
             .with_context(|| format!("failed to run ffprobe on {}", path.display()))?;
 
@@ -178,11 +179,31 @@ impl Toolchain {
     }
 }
 
+/// Returns an input path argument that ffmpeg/ffprobe will always open as a
+/// local filesystem path rather than parsing leading `-` as an option or a
+/// `:` in a relative filename (such as ISO-8601 timestamps) as a URL scheme.
+pub fn local_input_arg(path: &Path) -> std::ffi::OsString {
+    if path.is_absolute() {
+        return path.as_os_str().to_os_string();
+    }
+    let text = path.to_string_lossy();
+    if text.starts_with("./") || text.starts_with("../") {
+        path.as_os_str().to_os_string()
+    } else {
+        Path::new(".").join(path).into_os_string()
+    }
+}
+
 fn which(binary: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
     let path = std::env::var_os("PATH").unwrap_or_default();
     for directory in std::env::split_paths(&path) {
         let candidate = directory.join(binary);
-        if candidate.is_file() {
+        if candidate.is_file()
+            && std::fs::metadata(&candidate)
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        {
             return Ok(candidate);
         }
     }
@@ -217,9 +238,17 @@ fn parse_probe(json: &Value, path: &Path) -> Result<ProbeInfo> {
         .unwrap_or_default();
     let format = json.get("format").cloned().unwrap_or(Value::Null);
 
-    let video = streams
-        .iter()
-        .find(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("video"));
+    // Ignore embedded album cover art (`attached_pic == 1`) so MP3/M4A/FLAC
+    // songs with artwork are classified as Audio rather than Video.
+    let video = streams.iter().find(|stream| {
+        stream.get("codec_type").and_then(Value::as_str) == Some("video")
+            && stream
+                .get("disposition")
+                .and_then(|d| d.get("attached_pic"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                == 0
+    });
     let audio = streams
         .iter()
         .find(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("audio"));
@@ -236,6 +265,7 @@ fn parse_probe(json: &Value, path: &Path) -> Result<ProbeInfo> {
 
     let is_image = video.is_some()
         && audio.is_none()
+        && format_name != "apng"
         && (looks_like_image(path)
             || format_name.contains("image2")
             || format_name.contains("png_pipe")
@@ -249,32 +279,51 @@ fn parse_probe(json: &Value, path: &Path) -> Result<ProbeInfo> {
         MediaKind::Audio
     };
 
-    let duration = format
+    let format_duration = format
         .get("duration")
         .and_then(Value::as_str)
         .and_then(|value| value.parse::<f64>().ok())
-        .or_else(|| {
-            video
-                .and_then(|stream| stream.get("duration"))
-                .and_then(Value::as_str)
-                .and_then(|value| value.parse::<f64>().ok())
-        })
-        .or_else(|| {
-            audio
-                .and_then(|stream| stream.get("duration"))
-                .and_then(Value::as_str)
-                .and_then(|value| value.parse::<f64>().ok())
-        })
-        .unwrap_or(0.0);
+        .filter(|value| value.is_finite() && *value > 0.0);
+    let video_duration = video
+        .and_then(|stream| stream.get("duration"))
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0);
+    let audio_duration = audio
+        .and_then(|stream| stream.get("duration"))
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0);
 
-    let width = video
+    // For video clips, prefer the video stream duration when shorter than the
+    // container duration (avoiding early video EOF during xfade when audio
+    // outlasts video).
+    let duration = match kind {
+        MediaKind::Video => match (video_duration, format_duration) {
+            (Some(v), Some(f)) => v.min(f),
+            (Some(v), None) => v,
+            (None, Some(f)) => f,
+            (None, None) => audio_duration.unwrap_or(0.0),
+        },
+        _ => format_duration
+            .or(video_duration)
+            .or(audio_duration)
+            .unwrap_or(0.0),
+    };
+
+    let raw_width = video
         .and_then(|stream| stream.get("width"))
         .and_then(Value::as_u64)
         .map(|value| value as u32);
-    let height = video
+    let raw_height = video
         .and_then(|stream| stream.get("height"))
         .and_then(Value::as_u64)
         .map(|value| value as u32);
+    let (width, height) = if video.is_some_and(is_quarter_turn_rotated) {
+        (raw_height, raw_width)
+    } else {
+        (raw_width, raw_height)
+    };
     let sample_rate = audio
         .and_then(|stream| stream.get("sample_rate"))
         .and_then(Value::as_str)
@@ -302,6 +351,23 @@ fn parse_probe(json: &Value, path: &Path) -> Result<ProbeInfo> {
             .and_then(Value::as_str)
             .map(str::to_string),
     })
+}
+
+fn is_quarter_turn_rotated(stream: &Value) -> bool {
+    let from_tags = stream
+        .get("tags")
+        .and_then(|tags| tags.get("rotate"))
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<i64>().ok());
+    let from_side_data = stream
+        .get("side_data_list")
+        .and_then(Value::as_array)
+        .and_then(|list| {
+            list.iter()
+                .find_map(|entry| entry.get("rotation").and_then(Value::as_i64))
+        });
+    let angle = from_side_data.or(from_tags).unwrap_or(0).abs() % 360;
+    angle == 90 || angle == 270
 }
 
 fn looks_like_image(path: &Path) -> bool {

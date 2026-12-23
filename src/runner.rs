@@ -51,6 +51,10 @@ const PIPE_DRAIN_WAIT: Duration = Duration::from_secs(1);
 /// stderr, and a cancelled run returns `Cancelled` after the child is killed
 /// and reaped.
 pub fn run(mut command: Command, control: &RenderControl) -> Result<String> {
+    if control.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+    control.progress_us.store(0, Ordering::Relaxed);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -69,10 +73,10 @@ pub fn run(mut command: Command, control: &RenderControl) -> Result<String> {
     let (progress_done_tx, progress_done) = mpsc::channel::<()>();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(|line| line.ok()) {
-            if let Some(value) = line.strip_prefix("out_time_us=") {
-                if let Ok(micros) = value.trim().parse::<i64>() {
-                    progress.store(micros.max(0) as u64, Ordering::Relaxed);
-                }
+            if let Some(value) = line.strip_prefix("out_time_us=")
+                && let Ok(micros) = value.trim().parse::<i64>()
+            {
+                progress.store(micros.max(0) as u64, Ordering::Relaxed);
             }
         }
         let _ = progress_done_tx.send(());
@@ -181,5 +185,17 @@ mod tests {
         let script = "head -c 3000000 /dev/zero | tr '\\0' x >&2";
         let stderr = run(shell(script), &RenderControl::new()).expect("run");
         assert!(stderr.len() <= STDERR_TAIL);
+    }
+
+    #[test]
+    fn pre_cancelled_control_never_spawns_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let control = RenderControl::new();
+        control.cancel();
+        let error = run(shell(&format!("touch '{}'", marker.display())), &control)
+            .expect_err("must be cancelled");
+        assert!(error.downcast_ref::<Cancelled>().is_some());
+        assert!(!marker.exists(), "pre-cancelled run must not spawn child");
     }
 }

@@ -75,7 +75,7 @@ A project has four default tracks: `Video 1` (primary), `Overlay`, `Music`, and
     {
       "id": "effect-18f...",
       "kind": "brightness",
-      "params": { "amount": 0.08 }
+      "params": { "brightness": 0.08 }
     }
   ],
   "transition": { "kind": "dissolve", "duration": 0.5 },

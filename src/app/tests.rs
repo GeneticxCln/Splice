@@ -543,3 +543,200 @@ fn playback_carries_on_into_the_next_slice() {
     assert!(preview.playhead >= 29.9, "resumed at {}", preview.playhead);
     assert_eq!(preview.window(), Some((25.0, 55.0)));
 }
+
+#[test]
+fn escape_does_not_dismiss_recovery_and_disable_autosave() {
+    let (mut app, ctx, _) = app_with_clips(1);
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("recover-esc.splice");
+    app.save_to(&ctx, &path);
+
+    std::thread::sleep(Duration::from_millis(20));
+    let mut edited = app.project.clone();
+    edited.name = "Recovered".into();
+    autosave::write_autosave(&path, &edited, dir.path()).expect("autosave");
+
+    app.open_project(&path);
+    assert!(matches!(app.dialog, Dialog::Recover(_)));
+    assert!(app.recovery_unresolved);
+
+    run(
+        &mut app,
+        &ctx,
+        raw_input(
+            key(Key::Escape, egui::Modifiers::NONE),
+            egui::Modifiers::NONE,
+        ),
+    );
+    assert!(
+        matches!(app.dialog, Dialog::Recover(_)),
+        "Escape must not dismiss crash recovery without a decision"
+    );
+}
+
+#[test]
+fn rapid_split_and_delete_produce_separate_undo_entries() {
+    let (mut app, _ctx, _) = app_with_clips(1); // 1 clip of 4.0s
+    let id = app.project.primary_video_track().unwrap().clips[0]
+        .id
+        .clone();
+    app.selected_clip = Some(id);
+    app.seek_to(2.0);
+    app.split_selected();
+    assert_eq!(app.project.primary_video_track().unwrap().clips.len(), 2);
+    // Immediately delete the newly selected right half (<650ms).
+    app.delete_selected();
+    assert_eq!(app.project.primary_video_track().unwrap().clips.len(), 1);
+    // Single undo should bring back the deleted split half, leaving 2 clips.
+    app.undo();
+    assert_eq!(
+        app.project.primary_video_track().unwrap().clips.len(),
+        2,
+        "rapid split + delete must not coalesce into one undo step"
+    );
+}
+
+#[test]
+fn trim_start_wiggle_does_not_drift_motion_origin() {
+    let (mut app, _ctx, _) = app_with_clips(1);
+    let clip_id = {
+        let clip = &mut app.project.primary_video_track_mut().unwrap().clips[0];
+        clip.start = 2.0;
+        clip.in_point = 2.0;
+        clip.out_point = 6.0;
+        clip.motion.set_keyframe(
+            0.0,
+            crate::motion::MotionValue {
+                scale: 1.0,
+                ..Default::default()
+            },
+        );
+        clip.motion.set_keyframe(
+            4.0,
+            crate::motion::MotionValue {
+                scale: 1.5,
+                ..Default::default()
+            },
+        );
+        clip.id.clone()
+    };
+    // Wiggle left trim handle out to in_point=1.0, then back to 2.0 in one drag.
+    app.handle_timeline_action(TimelineAction::TrimClip {
+        clip_id: clip_id.clone(),
+        start: 1.0,
+        in_point: 1.0,
+        out_point: 6.0,
+    });
+    app.handle_timeline_action(TimelineAction::TrimClip {
+        clip_id: clip_id.clone(),
+        start: 2.0,
+        in_point: 2.0,
+        out_point: 6.0,
+    });
+    app.handle_timeline_action(TimelineAction::FinishTrim(clip_id.clone()));
+    let origin = app.project.clip_by_id(&clip_id).unwrap().1.motion.origin;
+    assert!(
+        origin.abs() < 1e-6,
+        "wiggling left trim handle back to start must not shift motion origin, got {origin}"
+    );
+}
+
+#[test]
+fn parse_hex_color_handles_multibyte_utf8_without_panicking() {
+    let fallback = Color32::from_rgb(245, 242, 234);
+    assert_eq!(parse_hex_color("🎬🎬"), fallback);
+    assert_eq!(parse_hex_color("#🎬🎬"), fallback);
+    assert_eq!(parse_hex_color("ééé"), fallback);
+    assert_eq!(
+        parse_hex_color("#112233"),
+        Color32::from_rgb(0x11, 0x22, 0x33)
+    );
+}
+
+#[test]
+fn save_as_clears_previous_project_autosave() {
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("a.splice");
+    let path_b = dir.path().join("b.splice");
+
+    let (mut app, ctx) = new_app();
+    app.project.name = "Project A".into();
+    app.save_to(&ctx, &path_a);
+
+    std::thread::sleep(Duration::from_millis(20));
+    app.project.name = "Project A edited".into();
+    autosave::write_autosave(&path_a, &app.project, dir.path()).unwrap();
+    assert!(autosave::autosave_path(&path_a).exists());
+
+    app.save_to(&ctx, &path_b);
+    assert!(
+        !autosave::autosave_path(&path_a).exists(),
+        "Save As must remove the previous project's autosave"
+    );
+
+    let (mut reopened, _ctx2) = new_app();
+    reopened.open_project(&path_a);
+    assert_eq!(
+        reopened.dialog,
+        Dialog::None,
+        "reopening A after Save As must not show a false recovery prompt"
+    );
+}
+
+#[test]
+fn recover_from_refreshes_export_preset_and_title_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("format.splice");
+    let mut saved = Project::new("Landscape");
+    save_project(&path, &mut saved, Some(dir.path())).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+
+    let shorts = Project::new_shorts("Recovered Short");
+    autosave::write_autosave(&path, &shorts, dir.path()).unwrap();
+
+    let (mut app, _ctx) = new_app();
+    app.open_project(&path);
+    let Dialog::Recover(recovery) = app.dialog.clone() else {
+        panic!("expected recovery dialog, got {:?}", app.dialog);
+    };
+    app.recover_from(&recovery);
+
+    assert_eq!(app.export_preset, ExportPreset::PShorts1080p);
+    assert!(
+        (app.title_draft.position_y - 0.38).abs() < 1e-6,
+        "title_draft should reflect recovered portrait format, got {}",
+        app.title_draft.position_y
+    );
+}
+
+#[test]
+fn new_project_save_as_and_open_keep_dialog_paths_and_errors_clean() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let path_a = dir_a.path().join("a.splice");
+    let path_b = dir_b.path().join("b.splice");
+
+    let (mut app, ctx) = new_app();
+    app.save_to(&ctx, &path_a);
+    assert_eq!(app.import_path, dir_a.path().display().to_string());
+
+    app.save_to(&ctx, &path_b);
+    assert_eq!(
+        app.import_path,
+        dir_b.path().display().to_string(),
+        "Save As must update import_path to the new project folder"
+    );
+
+    app.new_project();
+    assert!(
+        app.open_path.is_empty(),
+        "New Project must clear stale open_path, got {:?}",
+        app.open_path
+    );
+
+    app.title_error = Some("stale title error".into());
+    app.automovie_error = Some("stale automovie error".into());
+    app.open_project(&path_a);
+    assert!(app.title_error.is_none());
+    assert!(app.automovie_error.is_none());
+}

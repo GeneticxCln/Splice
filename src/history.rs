@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::model::Project;
@@ -10,7 +11,7 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(650);
 /// user does not have to undo the same gesture hundreds of times.
 #[derive(Default)]
 pub struct History {
-    undo: Vec<Project>,
+    undo: VecDeque<Project>,
     redo: Vec<Project>,
     last_checkpoint: Option<Instant>,
 }
@@ -20,15 +21,27 @@ impl History {
         self.checkpoint_at(snapshot, Instant::now());
     }
 
+    /// Always pushes a standalone undo entry (for discrete commands such as
+    /// split, delete, duplicate, add, or track move) so fast sequential actions
+    /// are never merged into one undo step.
+    pub fn checkpoint_discrete(&mut self, snapshot: Project) {
+        self.undo.push_back(snapshot);
+        if self.undo.len() > MAX_UNDO {
+            self.undo.pop_front();
+        }
+        self.redo.clear();
+        self.last_checkpoint = None;
+    }
+
     pub fn checkpoint_at(&mut self, snapshot: Project, now: Instant) {
         let coalesce = self
             .last_checkpoint
-            .map(|last| now.duration_since(last) < COALESCE_WINDOW)
+            .map(|last| now.saturating_duration_since(last) < COALESCE_WINDOW)
             .unwrap_or(false);
         if !coalesce || self.undo.is_empty() {
-            self.undo.push(snapshot);
+            self.undo.push_back(snapshot);
             if self.undo.len() > MAX_UNDO {
-                self.undo.remove(0);
+                self.undo.pop_front();
             }
         }
         self.redo.clear();
@@ -36,7 +49,7 @@ impl History {
     }
 
     pub fn undo(&mut self, current: &mut Project) -> bool {
-        let Some(previous) = self.undo.pop() else {
+        let Some(previous) = self.undo.pop_back() else {
             return false;
         };
         self.redo.push(std::mem::replace(current, previous));
@@ -48,7 +61,10 @@ impl History {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        self.undo.push(std::mem::replace(current, next));
+        self.undo.push_back(std::mem::replace(current, next));
+        if self.undo.len() > MAX_UNDO {
+            self.undo.pop_front();
+        }
         self.last_checkpoint = None;
         true
     }
@@ -123,5 +139,19 @@ mod tests {
         assert!(history.can_redo());
         history.checkpoint_at(Project::new("C"), start + Duration::from_secs(1));
         assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn discrete_checkpoints_do_not_coalesce_and_backward_time_does_not_panic() {
+        let mut history = History::default();
+        let later = Instant::now() + Duration::from_secs(1);
+        let earlier = later - Duration::from_millis(500);
+        history.checkpoint_at(Project::new("A"), later);
+        // Must not panic when `now < last`.
+        history.checkpoint_at(Project::new("B"), earlier);
+        // Discrete checkpoints never coalesce even within 650ms.
+        history.checkpoint_discrete(Project::new("C"));
+        history.checkpoint_discrete(Project::new("D"));
+        assert!(history.undo_len() >= 3);
     }
 }

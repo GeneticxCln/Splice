@@ -63,6 +63,15 @@ impl ClipMotion {
         self.keyframes.is_empty()
     }
 
+    /// Resets origin and easing when no keyframes remain so save/load round-trips
+    /// stay identical in memory and on disk.
+    pub fn reset_if_empty(&mut self) {
+        if self.keyframes.is_empty() {
+            self.origin = 0.0;
+            self.easing = MotionEasing::Linear;
+        }
+    }
+
     pub fn sorted_keyframes(&self) -> Vec<&MotionKeyframe> {
         let mut keyframes: Vec<&MotionKeyframe> = self
             .keyframes
@@ -205,20 +214,54 @@ impl ClipMotion {
         self.clone()
     }
 
-    fn motion_points(&self, duration: f64) -> Vec<(f64, MotionValue)> {
+    /// Returns the unclipped consecutive keyframe spans (in clip-local seconds,
+    /// where `start` may be negative and `end` may exceed `duration`) that
+    /// overlap `[0, duration]`. Preserving the original `(start, end)` bounds
+    /// lets FFmpeg evaluate non-linear easing identically across splits, trims,
+    /// and preview windows instead of re-easing over a truncated span.
+    fn visible_spans(&self, duration: f64) -> Vec<(f64, f64, MotionValue, MotionValue)> {
         let duration = duration.max(0.01);
-        let mut points: Vec<(f64, MotionValue)> = Vec::new();
-        points.push((0.0, self.sample(0.0)));
+        let keyframes = self.sorted_keyframes();
+        if keyframes.is_empty() {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        let first_local = keyframes[0].time - self.origin;
+        if first_local > EPSILON && first_local < duration {
+            let v0 = MotionValue::from_keyframe(keyframes[0]).clamped();
+            spans.push((0.0, first_local, v0, v0));
+        }
+        for pair in keyframes.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            let seg_start = a.time - self.origin;
+            let seg_end = b.time - self.origin;
+            if seg_end <= EPSILON || seg_start >= duration - EPSILON {
+                continue;
+            }
+            if seg_end - seg_start <= EPSILON {
+                continue;
+            }
+            spans.push((
+                seg_start,
+                seg_end,
+                MotionValue::from_keyframe(a).clamped(),
+                MotionValue::from_keyframe(b).clamped(),
+            ));
+        }
+        spans
+    }
+
+    fn sampled_values(&self, duration: f64) -> Vec<MotionValue> {
+        let duration = duration.max(0.01);
+        let mut values = vec![self.sample(0.0), self.sample(duration)];
         for keyframe in self.sorted_keyframes() {
             let local_time = keyframe.time - self.origin;
             if local_time > EPSILON && local_time < duration - EPSILON {
-                points.push((local_time, MotionValue::from_keyframe(keyframe).clamped()));
+                values.push(MotionValue::from_keyframe(keyframe).clamped());
             }
         }
-        points.push((duration, self.sample(duration)));
-        points.sort_by(|a, b| a.0.total_cmp(&b.0));
-        points.dedup_by(|a, b| (a.0 - b.0).abs() <= EPSILON);
-        points
+        values
     }
 
     /// Returns the `zoompan` expressions for scale, horizontal pan, and
@@ -228,28 +271,22 @@ impl ClipMotion {
             return None;
         }
         let duration = duration.max(0.01);
-        let points = self.motion_points(duration);
-        let frames: Vec<(i64, MotionValue)> = points
-            .iter()
-            .map(|(time, value)| ((time.clamp(0.0, duration) * FPS).round() as i64, *value))
-            .collect();
-        if frames.is_empty()
-            || frames
-                .iter()
-                .all(|(_, value)| value.has_scale_pan_identity())
-        {
+        let values = self.sampled_values(duration);
+        if values.iter().all(|value| value.has_scale_pan_identity()) {
             return None;
         }
+        let spans = self.visible_spans(duration);
+        let tail = self.sample(duration);
 
         Some((
-            piecewise(&frames, |value| value.scale, self.easing, 1.0, "on"),
+            piecewise_spans_frames(&spans, tail, |value| value.scale, self.easing, "on"),
             format!(
                 "iw/2-(iw/zoom/2)+({})*iw*0.12",
-                piecewise(&frames, |value| value.pan_x, self.easing, 0.0, "on")
+                piecewise_spans_frames(&spans, tail, |value| value.pan_x, self.easing, "on")
             ),
             format!(
                 "ih/2-(ih/zoom/2)+({})*ih*0.12",
-                piecewise(&frames, |value| value.pan_y, self.easing, 0.0, "on")
+                piecewise_spans_frames(&spans, tail, |value| value.pan_y, self.easing, "on")
             ),
         ))
     }
@@ -259,20 +296,41 @@ impl ClipMotion {
         if self.is_empty() {
             return None;
         }
-        let points = self.motion_points(duration.max(0.01));
-        if points
-            .iter()
-            .all(|(_, value)| value.rotation.abs() < EPSILON)
-        {
+        let duration = duration.max(0.01);
+        let values = self.sampled_values(duration);
+        if values.iter().all(|value| value.rotation.abs() < EPSILON) {
             return None;
         }
-        Some(piecewise_seconds(
-            &points,
+        let spans = self.visible_spans(duration);
+        let tail = self.sample(duration);
+        Some(piecewise_spans_seconds(
+            &spans,
+            tail,
             |value| value.rotation.to_radians(),
             self.easing,
-            0.0,
             "t",
         ))
+    }
+
+    /// If opacity is non-1.0 and constant across the clip, returns that single
+    /// alpha value so the renderer can use a fast SIMD `colorchannelmixer`.
+    pub fn constant_opacity(&self, duration: f64) -> Option<f64> {
+        if self.is_empty() {
+            return None;
+        }
+        let values = self.sampled_values(duration.max(0.01));
+        let first = values.first()?.opacity;
+        if (first - 1.0).abs() < EPSILON {
+            return None;
+        }
+        if values
+            .iter()
+            .all(|value| (value.opacity - first).abs() < EPSILON)
+        {
+            Some(first)
+        } else {
+            None
+        }
     }
 
     /// Returns a 0..1 expression for the alpha channel in an RGBA pass.
@@ -280,18 +338,21 @@ impl ClipMotion {
         if self.is_empty() {
             return None;
         }
-        let points = self.motion_points(duration.max(0.01));
-        if points
+        let duration = duration.max(0.01);
+        let values = self.sampled_values(duration);
+        if values
             .iter()
-            .all(|(_, value)| (value.opacity - 1.0).abs() < EPSILON)
+            .all(|value| (value.opacity - 1.0).abs() < EPSILON)
         {
             return None;
         }
-        Some(piecewise_seconds(
-            &points,
+        let spans = self.visible_spans(duration);
+        let tail = self.sample(duration);
+        Some(piecewise_spans_seconds(
+            &spans,
+            tail,
             |value| value.opacity,
             self.easing,
-            1.0,
             "T",
         ))
     }
@@ -358,74 +419,84 @@ fn segment_tree(segments: &[Segment], tail: String, variable: &str) -> String {
     }
 }
 
-fn piecewise(
-    frames: &[(i64, MotionValue)],
+fn piecewise_spans_frames(
+    spans: &[(f64, f64, MotionValue, MotionValue)],
+    tail: MotionValue,
     property: impl Fn(&MotionValue) -> f64,
     easing: MotionEasing,
-    fallback: f64,
     variable: &str,
 ) -> String {
-    if frames.is_empty() {
-        return format!("{fallback:.6}");
+    let tail_str = format!("{:.6}", property(&tail));
+    if spans.is_empty() {
+        return tail_str;
     }
-    if frames.len() == 1 {
-        return format!("{:.6}", property(&frames[0].1));
-    }
-    let last = frames.last().expect("frames checked");
-    let mut segments = Vec::with_capacity(frames.len() - 1);
-    for pair in frames.windows(2) {
-        let (start_frame, start_value) = pair[0];
-        let (end_frame, end_value) = pair[1];
+    let mut segments = Vec::with_capacity(spans.len());
+    for (seg_start, seg_end, start_value, end_value) in spans {
+        let start_frame = (seg_start * FPS).round() as i64;
+        let end_frame = (seg_end * FPS).round() as i64;
         let span = end_frame - start_frame;
-        // Keyframes that land on the same output frame leave a zero-length
-        // span that can never be selected.
         if span <= 0 {
             continue;
         }
-        let start = property(&start_value);
-        let end = property(&end_value);
-        let u = format!("(({variable}-{start_frame})/{span})");
-        let eased = eased_progress(&u, easing);
+        let start = property(start_value);
+        let end = property(end_value);
+        let expr = if (end - start).abs() < 1e-9 {
+            format!("{start:.6}")
+        } else {
+            let offset = if start_frame < 0 {
+                format!("({variable}+{})", -start_frame)
+            } else {
+                format!("({variable}-{start_frame})")
+            };
+            let u = format!("({offset}/{span})");
+            let eased = eased_progress(&u, easing);
+            format!("{start:.6}+({end:.6}-{start:.6})*{eased}")
+        };
         segments.push(Segment {
             end: end_frame.to_string(),
-            expr: format!("{start:.6}+({end:.6}-{start:.6})*{eased}"),
+            expr,
         });
     }
-    segment_tree(&segments, format!("{:.6}", property(&last.1)), variable)
+    segment_tree(&segments, tail_str, variable)
 }
 
-fn piecewise_seconds(
-    points: &[(f64, MotionValue)],
+fn piecewise_spans_seconds(
+    spans: &[(f64, f64, MotionValue, MotionValue)],
+    tail: MotionValue,
     property: impl Fn(&MotionValue) -> f64,
     easing: MotionEasing,
-    fallback: f64,
     variable: &str,
 ) -> String {
-    if points.is_empty() {
-        return format!("{fallback:.6}");
+    let tail_str = format!("{:.6}", property(&tail));
+    if spans.is_empty() {
+        return tail_str;
     }
-    if points.len() == 1 {
-        return format!("{:.6}", property(&points[0].1));
-    }
-    let last = points.last().expect("points checked");
-    let mut segments = Vec::with_capacity(points.len() - 1);
-    for pair in points.windows(2) {
-        let (start_time, start_value) = pair[0];
-        let (end_time, end_value) = pair[1];
-        let span = end_time - start_time;
+    let mut segments = Vec::with_capacity(spans.len());
+    for (seg_start, seg_end, start_value, end_value) in spans {
+        let span = seg_end - seg_start;
         if span <= 0.0 {
             continue;
         }
-        let start = property(&start_value);
-        let end = property(&end_value);
-        let u = format!("(({variable}-{start_time:.6})/{span:.6})");
-        let eased = eased_progress(&u, easing);
+        let start = property(start_value);
+        let end = property(end_value);
+        let expr = if (end - start).abs() < 1e-9 {
+            format!("{start:.6}")
+        } else {
+            let offset = if *seg_start < 0.0 {
+                format!("({variable}+{:.6})", -seg_start)
+            } else {
+                format!("({variable}-{seg_start:.6})")
+            };
+            let u = format!("({offset}/{span:.6})");
+            let eased = eased_progress(&u, easing);
+            format!("{start:.6}+({end:.6}-{start:.6})*{eased}")
+        };
         segments.push(Segment {
-            end: format!("{end_time:.6}"),
-            expr: format!("{start:.6}+({end:.6}-{start:.6})*{eased}"),
+            end: format!("{seg_end:.6}"),
+            expr,
         });
     }
-    segment_tree(&segments, format!("{:.6}", property(&last.1)), variable)
+    segment_tree(&segments, tail_str, variable)
 }
 
 #[cfg(test)]
@@ -686,5 +757,45 @@ mod tests {
         motion.sort_and_dedupe();
         let (scale, _, _) = motion.zoompan_expressions(2.0).expect("scale");
         assert!(scale.contains("2.000000"), "later span lost: {scale}");
+    }
+
+    #[test]
+    fn split_preserves_non_linear_easing_in_generated_expressions() {
+        // 10s clip with EaseIn from scale 1.0 to 2.0. At t=7.5s (local 2.5s of
+        // right half split at 5.0s), true EaseIn is 1.0 + 0.75^2 = 1.5625.
+        // A broken truncated-span expression re-eases from 1.25 to 2.0 and
+        // references 1.250000 instead of preserving the original 0..10s curve!
+        let original = ClipMotion {
+            keyframes: vec![
+                MotionKeyframe {
+                    time: 0.0,
+                    scale: 1.0,
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                    rotation: 0.0,
+                    opacity: 1.0,
+                },
+                MotionKeyframe {
+                    time: 10.0,
+                    scale: 2.0,
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                    rotation: 0.0,
+                    opacity: 1.0,
+                },
+            ],
+            easing: MotionEasing::EaseIn,
+            origin: 0.0,
+        };
+        let (_left, right) = original.split(5.0);
+        let (scale, _, _) = right.zoompan_expressions(5.0).expect("scale");
+        assert!(
+            !scale.contains("1.250000"),
+            "split right half must keep original eased span, not re-ease from 1.25: {scale}"
+        );
+        assert!(
+            scale.contains("1.000000") && scale.contains("2.000000"),
+            "split right half must evaluate against original 1.0..2.0 span: {scale}"
+        );
     }
 }

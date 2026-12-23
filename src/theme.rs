@@ -146,16 +146,32 @@ fn install_fonts(ctx: &egui::Context) {
         fonts
             .font_data
             .insert((*name).to_string(), FontData::from_owned(bytes).into());
-        let family = if *name == "mono" {
-            FontFamily::Monospace
-        } else {
-            FontFamily::Proportional
-        };
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .insert(0, (*name).to_string());
+        match *name {
+            "ui" => {
+                // Regular DejaVu Sans must be Proportional[0] so body text
+                // does not render in bold across the entire UI.
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, (*name).to_string());
+            }
+            "ui-bold" => {
+                fonts
+                    .families
+                    .entry(FontFamily::Name("ui-bold".into()))
+                    .or_default()
+                    .insert(0, (*name).to_string());
+            }
+            "mono" => {
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .insert(0, (*name).to_string());
+            }
+            _ => {}
+        }
     }
     ctx.set_fonts(fonts);
 }
@@ -230,10 +246,24 @@ pub fn format_time(seconds: f64) -> String {
 }
 
 pub fn short_time(seconds: f64) -> String {
-    let seconds = seconds.max(0.0);
-    if seconds >= 60.0 {
-        format!("{:.0}:{:04.1}", (seconds / 60.0).floor(), seconds % 60.0)
+    let tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    if tenths >= 600 {
+        let minutes = tenths / 600;
+        let rem = tenths % 600;
+        format!("{minutes}:{:02}.{}", rem / 10, rem % 10)
     } else {
-        format!("{seconds:.1}s")
+        format!("{}.{}s", tenths / 10, tenths % 10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_time_never_formats_sixty_seconds() {
+        assert_eq!(short_time(59.96), "1:00.0");
+        assert_eq!(short_time(119.96), "2:00.0");
+        assert_eq!(short_time(5.2), "5.2s");
     }
 }

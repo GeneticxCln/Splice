@@ -422,6 +422,7 @@ impl SpliceApp {
                 let mut selected = self.selected_media.clone();
                 let mut placement: Option<(Placement, String)> = None;
                 let mut relink: Option<String> = None;
+                let mut remove_asset: Option<String> = None;
                 let mut add_all = false;
                 egui::ScrollArea::vertical()
                     .id_salt("media-scroll")
@@ -501,10 +502,19 @@ impl SpliceApp {
                                         ui.label(
                                             RichText::new(detail).size(10.0).color(theme::MUTED),
                                         );
+                                        let in_use = self.project.tracks.iter().any(|track| {
+                                            track
+                                                .clips
+                                                .iter()
+                                                .any(|clip| clip.media_id.as_deref() == Some(asset.id.as_str()))
+                                        });
                                         if offline {
                                             ui.horizontal(|ui| {
                                                 if ui.small_button("Relink…").clicked() {
                                                     relink = Some(asset.id.clone());
+                                                }
+                                                if !in_use && ui.small_button("Remove").clicked() {
+                                                    remove_asset = Some(asset.id.clone());
                                                 }
                                                 ui.label(
                                                     RichText::new(
@@ -551,6 +561,9 @@ impl SpliceApp {
                                                         }
                                                     }
                                                 }
+                                                if !in_use && ui.small_button("Remove").clicked() {
+                                                    remove_asset = Some(asset.id.clone());
+                                                }
                                             });
                                         }
                                     });
@@ -596,8 +609,22 @@ impl SpliceApp {
                 if let Some(id) = relink {
                     self.open_dialog(Dialog::Relink(id));
                 }
+                if let Some(id) = remove_asset {
+                    let snapshot = self.project.clone();
+                    match edit::remove_media_asset(&mut self.project, &id) {
+                        Ok(()) => {
+                            if self.selected_media.as_deref() == Some(id.as_str()) {
+                                self.selected_media = None;
+                            }
+                            self.push_undo_discrete_snapshot(snapshot);
+                            self.mark_edited();
+                            self.set_status("Removed unused media from library", false);
+                        }
+                        Err(error) => self.set_status(format!("{error:#}"), true),
+                    }
+                }
                 if add_all {
-                    self.push_undo();
+                    let snapshot = self.project.clone();
                     let mut added = 0usize;
                     for asset in self.project.media.clone() {
                         if self.missing.contains(&asset.id) {
@@ -610,6 +637,7 @@ impl SpliceApp {
                         }
                     }
                     if added > 0 {
+                        self.push_undo_discrete_snapshot(snapshot);
                         self.mark_edited();
                         self.set_status(format!("Added {added} visual clips to Video 1"), false);
                     }
@@ -806,10 +834,8 @@ impl SpliceApp {
                 if let Some(error) = &diagnostic {
                     ui.label(RichText::new(error).size(10.0).color(theme::DANGER));
                 }
-                if toggle_playback {
-                    if let Some(preview) = &mut self.preview {
-                        preview.toggle_playback(duration);
-                    }
+                if toggle_playback && let Some(preview) = &mut self.preview {
+                    preview.toggle_playback(duration);
                 }
                 if let Some(time) = seek {
                     self.seek_to(time);
@@ -877,7 +903,13 @@ impl SpliceApp {
             .clip_by_id(&selection)
             .and_then(|(_, clip)| clip.media_id.clone())
             .and_then(|id| self.project.media_by_id(&id).cloned());
-        let snapshot = self.project.clone();
+        // Clone only the edited clip on idle frames; construct a full Project
+        // undo snapshot lazily only when a control actually changes.
+        let original_clip = self
+            .project
+            .clip_by_id(&selection)
+            .map(|(_, clip)| clip.clone())
+            .expect("selected clip exists");
         let destinations = edit::valid_destinations(&self.project, &selection);
         let mut move_to: Option<String> = None;
         let mut changed = false;
@@ -912,12 +944,13 @@ impl SpliceApp {
         });
         ui.add_space(4.0);
 
-        let local_playhead = self.playhead();
+        let global_playhead = self.playhead();
         let clip = self
             .project
             .clip_by_id_mut(&selection)
             .map(|(_, clip)| clip)
             .expect("selected clip exists");
+        let local_playhead = (global_playhead - clip.start).clamp(0.0, clip.duration());
 
         let name_response = ui.add(
             egui::TextEdit::singleline(&mut clip.name)
@@ -973,14 +1006,46 @@ impl SpliceApp {
                 ui.end_row();
                 if let Some(asset) = &asset {
                     ui.label(RichText::new("Source").size(10.0).color(theme::MUTED));
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · in {:.2}s / out {:.2}s",
-                            asset.name, clip.in_point, clip.out_point
-                        ))
-                        .size(10.0)
-                        .color(theme::MUTED),
-                    );
+                    if asset.kind != MediaKind::Image && asset.duration > 0.1 {
+                        let old_in = clip.in_point;
+                        let max_in = (clip.out_point - 0.1).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&asset.name).size(10.0).color(theme::MUTED));
+                            let in_resp = ui.add(
+                                egui::DragValue::new(&mut clip.in_point)
+                                    .speed(0.05)
+                                    .range(0.0..=max_in)
+                                    .prefix("in ")
+                                    .suffix("s"),
+                            );
+                            if in_resp.changed() {
+                                let delta = clip.in_point - old_in;
+                                clip.motion = clip.motion.trim_start(delta, clip.duration());
+                                changed = true;
+                            }
+                            let min_out = (clip.in_point + 0.1).min(asset.duration);
+                            let out_resp = ui.add(
+                                egui::DragValue::new(&mut clip.out_point)
+                                    .speed(0.05)
+                                    .range(min_out..=asset.duration)
+                                    .prefix("out ")
+                                    .suffix("s"),
+                            );
+                            if out_resp.changed() {
+                                clip.motion = clip.motion.trim_end(clip.duration());
+                                changed = true;
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · in {:.2}s / out {:.2}s",
+                                asset.name, clip.in_point, clip.out_point
+                            ))
+                            .size(10.0)
+                            .color(theme::MUTED),
+                        );
+                    }
                     ui.end_row();
                 }
             });
@@ -988,13 +1053,13 @@ impl SpliceApp {
             clip.out_point = clip.in_point + new_duration.max(0.1);
         }
 
-        if let Some(asset) = &asset {
-            if self.missing.contains(&asset.id) {
-                ui.add_space(4.0);
-                theme::badge(ui, "Media offline · export blocked", theme::DANGER);
-                if ui.button("Relink source…").clicked() {
-                    self.dialog = Dialog::Relink(asset.id.clone());
-                }
+        if let Some(asset) = &asset
+            && self.missing.contains(&asset.id)
+        {
+            ui.add_space(4.0);
+            theme::badge(ui, "Media offline · export blocked", theme::DANGER);
+            if ui.button("Relink source…").clicked() {
+                self.dialog = Dialog::Relink(asset.id.clone());
             }
         }
 
@@ -1078,7 +1143,9 @@ impl SpliceApp {
                     changed |= response.changed();
                 }
             }
+        }
 
+        if track_kind != TrackKind::Audio && clip.title.is_none() {
             ui.add_space(6.0);
             ui.separator();
             theme::section_label(ui, "Effects");
@@ -1165,9 +1232,7 @@ impl SpliceApp {
                     theme::muted(ui, "No effects match that search.");
                 }
             });
-        }
 
-        if track_kind != TrackKind::Audio && clip.title.is_none() {
             ui.add_space(6.0);
             ui.separator();
             motion_editor(ui, &mut clip.motion, duration, local_playhead, &mut changed);
@@ -1223,6 +1288,10 @@ impl SpliceApp {
         );
 
         if changed {
+            let mut snapshot = self.project.clone();
+            if let Some((_, clip)) = snapshot.clip_by_id_mut(&selection) {
+                *clip = original_clip;
+            }
             self.push_undo_snapshot(snapshot);
             if is_primary {
                 edit::reflow_primary_ordered(&mut self.project);
@@ -1233,7 +1302,7 @@ impl SpliceApp {
             let before = self.project.clone();
             match edit::move_clip_to_track(&mut self.project, &selection, &track_id) {
                 Ok(()) => {
-                    self.push_undo_snapshot(before);
+                    self.push_undo_discrete_snapshot(before);
                     self.mark_edited();
                     self.set_status("Clip moved to another track", false);
                 }
@@ -1252,7 +1321,9 @@ impl SpliceApp {
     }
 
     pub(super) fn project_inspector(&mut self, ui: &mut Ui) {
-        let snapshot = self.project.clone();
+        let old_name = self.project.name.clone();
+        let old_settings = self.project.settings.clone();
+        let old_muted: Vec<bool> = self.project.tracks.iter().map(|t| t.muted).collect();
         let mut changed = false;
         let is_short = self.project.settings.is_short();
         let mut switch_short = None;
@@ -1354,12 +1425,12 @@ impl SpliceApp {
             self.invalidate_preview();
             changed = true;
         }
-        if let Some(framing) = switch_framing {
-            if self.project.settings.framing != framing {
-                self.project.settings.framing = framing;
-                self.invalidate_preview();
-                changed = true;
-            }
+        if let Some(framing) = switch_framing
+            && self.project.settings.framing != framing
+        {
+            self.project.settings.framing = framing;
+            self.invalidate_preview();
+            changed = true;
         }
 
         ui.add_space(8.0);
@@ -1405,6 +1476,12 @@ impl SpliceApp {
         );
 
         if changed {
+            let mut snapshot = self.project.clone();
+            snapshot.name = old_name;
+            snapshot.settings = old_settings;
+            for (track, muted) in snapshot.tracks.iter_mut().zip(old_muted) {
+                track.muted = muted;
+            }
             self.push_undo_snapshot(snapshot);
             self.dirty = true;
         }

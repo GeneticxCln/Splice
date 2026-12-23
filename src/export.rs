@@ -92,6 +92,9 @@ pub fn export_project_with(
         .ok_or_else(|| anyhow::anyhow!("output path has no parent directory"))?;
     std::fs::create_dir_all(directory)
         .with_context(|| format!("could not create output directory {}", directory.display()))?;
+    // Re-check after directory creation so symlinks or newly created parent
+    // paths containing `..` can never resolve onto a source media file.
+    guard_source_overwrite(project, project_dir, &output)?;
 
     let temp = directory.join(format!(
         ".splice-export-{}-{}.mp4",
@@ -127,6 +130,9 @@ pub fn export_project_with(
         bail!("export produced an empty file");
     }
 
+    if let Ok(file) = std::fs::File::open(&temp) {
+        let _ = file.sync_all();
+    }
     std::fs::rename(&temp, &output).with_context(|| {
         let _ = std::fs::remove_file(&temp);
         format!(
@@ -134,6 +140,9 @@ pub fn export_project_with(
             output.display()
         )
     })?;
+    if let Ok(dir) = std::fs::File::open(directory) {
+        let _ = dir.sync_all();
+    }
 
     Ok(ExportReport {
         output,
@@ -164,5 +173,75 @@ fn guard_source_overwrite(
 }
 
 fn normalize_existing(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    // Collapse `.` and `..` lexically first (so `/proj/new_dir/../clip.mp4`
+    // resolves to `/proj/clip.mp4` even before `new_dir` exists), then
+    // canonicalize the deepest existing ancestor so symlinks are resolved too.
+    let mut lexical = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canonical) = std::fs::canonicalize(&lexical) {
+        return canonical;
+    }
+    let mut ancestor = lexical.as_path();
+    let mut tail = Vec::new();
+    while let Some(name) = ancestor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut result = canon_parent;
+            for part in tail.into_iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        ancestor = parent;
+    }
+    lexical
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{MediaAsset, MediaKind, Project};
+
+    #[test]
+    fn guard_blocks_source_overwrite_through_nonexistent_parent_dotdot() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("clip.mp4");
+        std::fs::write(&source, b"original-video").unwrap();
+        let mut project = Project::new("p");
+        project.media.push(MediaAsset {
+            id: "m1".into(),
+            name: "clip".into(),
+            path: "clip.mp4".into(),
+            kind: MediaKind::Video,
+            duration: 2.0,
+            width: Some(640),
+            height: Some(360),
+            has_audio: false,
+            sample_rate: None,
+            channels: None,
+        });
+        let tricky_output = dir
+            .path()
+            .join("does-not-exist-yet")
+            .join("..")
+            .join("clip.mp4");
+        assert!(
+            guard_source_overwrite(&project, dir.path(), &tricky_output).is_err(),
+            "non-existent subdir + .. pointing to source media must be blocked"
+        );
+    }
 }

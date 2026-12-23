@@ -356,11 +356,10 @@ impl SpliceApp {
                         self.start_export();
                     }
                     if exporting {
-                        if ui.button("Cancel export").clicked() {
-                            if let Some(control) = &self.export_control {
+                        if ui.button("Cancel export").clicked()
+                            && let Some(control) = &self.export_control {
                                 control.cancel();
                             }
-                        }
                     } else if ui.button("Close").clicked() {
                         self.close_dialog();
                     }
@@ -596,7 +595,7 @@ impl SpliceApp {
                         self.dialog_error = Some("Choose the replacement source".to_string());
                         return;
                     }
-                    self.push_undo();
+                    let snapshot = self.project.clone();
                     match library::relink_media(
                         &mut self.project,
                         &self.project_dir,
@@ -605,6 +604,7 @@ impl SpliceApp {
                         &path,
                     ) {
                         Ok(info) => {
+                            self.push_undo_discrete_snapshot(snapshot);
                             self.mark_edited();
                             self.set_status(
                                 format!(
@@ -791,10 +791,10 @@ impl SpliceApp {
             .filter(|asset| asset.kind == MediaKind::Audio)
             .map(|asset| (asset.id.clone(), asset.name.clone()))
             .collect();
-        if let Some(id) = &self.automovie.music_media_id {
-            if !music_assets.iter().any(|(candidate, _)| candidate == id) {
-                self.automovie.music_media_id = None;
-            }
+        if let Some(id) = &self.automovie.music_media_id
+            && !music_assets.iter().any(|(candidate, _)| candidate == id)
+        {
+            self.automovie.music_media_id = None;
         }
         let mut window_open = true;
         egui::Window::new("AutoMovie")
@@ -922,10 +922,11 @@ impl SpliceApp {
                         )
                         .clicked()
                     {
-                        self.push_undo();
+                        let snapshot = self.project.clone();
                         let options = self.automovie.clone();
                         match automovie::build(&mut self.project, &options) {
                             Ok(report) => {
+                                self.push_undo_discrete_snapshot(snapshot);
                                 self.selected_clip = self
                                     .project
                                     .primary_video_track()
@@ -945,6 +946,7 @@ impl SpliceApp {
                                 self.automovie_error = None;
                             }
                             Err(error) => {
+                                self.project = snapshot;
                                 self.automovie_error = Some(format!("{error:#}"));
                             }
                         }
@@ -1215,6 +1217,7 @@ impl SpliceApp {
             Ok(stats) => {
                 self.voice_stats = Some(stats.clone());
                 if !stats.non_silent() {
+                    let _ = std::fs::remove_file(&stats.path);
                     self.voice_error = Some(format!(
                         "Recording looks silent (RMS {:.1} dBFS, peak {:.1} dBFS). Check the default microphone and try again.",
                         stats.rms_dbfs, stats.peak_dbfs
@@ -1223,6 +1226,7 @@ impl SpliceApp {
                     return;
                 }
                 let Some(tools) = self.tools.clone() else {
+                    let _ = std::fs::remove_file(&stats.path);
                     self.voice_error =
                         Some("ffprobe is required to import the recording".to_string());
                     return;

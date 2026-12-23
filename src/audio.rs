@@ -114,19 +114,23 @@ impl Recorder {
 
     pub fn stop(mut self) -> Result<RecordingStats> {
         self.stream.take();
-        if let Some(error) = self.error.lock().expect("mic error poisoned").take() {
+        if let Some(error) = self.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
             bail!("microphone stream error: {error}");
         }
-        let samples = std::mem::take(&mut *self.buffer.lock().expect("microphone buffer poisoned"));
+        let samples = std::mem::take(&mut *self.buffer.lock().unwrap_or_else(|e| e.into_inner()));
         if samples.is_empty() {
             bail!("microphone returned no audio samples");
         }
         let frames = samples.len() as f64 / self.channels as f64;
         let seconds = frames / self.sample_rate as f64;
         let rms = rms_dbfs(&samples);
-        let peak = samples
-            .iter()
-            .fold(0.0_f32, |max, sample| max.max(sample.abs()));
+        let peak = samples.iter().fold(0.0_f32, |max, sample| {
+            if sample.is_finite() {
+                max.max(sample.abs())
+            } else {
+                max
+            }
+        });
         let peak_dbfs = amplitude_dbfs(peak);
         write_wav(&self.path, self.sample_rate, self.channels, &samples)?;
 
@@ -141,6 +145,14 @@ impl Recorder {
             peak_dbfs,
             samples: samples.len(),
         })
+    }
+
+    /// Stops recording and discards captured samples without writing a WAV file.
+    pub fn cancel(mut self) {
+        self.stream.take();
+        if let Ok(mut buffer) = self.buffer.lock() {
+            buffer.clear();
+        }
     }
 }
 
@@ -329,10 +341,13 @@ fn spawn_decoder(
             "-",
         ]);
         command.stdout(Stdio::piped()).stderr(Stdio::null());
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                shared.lock().expect("audio monitor poisoned").error =
+                shared.lock().unwrap_or_else(|e| e.into_inner()).error =
                     Some(format!("could not start ffmpeg for audio: {error}"));
                 return;
             }
@@ -340,12 +355,23 @@ fn spawn_decoder(
         let mut stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
-                shared.lock().expect("audio monitor poisoned").error =
+                let _ = child.kill();
+                let _ = child.wait();
+                shared.lock().unwrap_or_else(|e| e.into_inner()).error =
                     Some("ffmpeg produced no audio pipe".to_string());
                 return;
             }
         };
-        *child_slot.lock().expect("audio child poisoned") = Some(child);
+        {
+            let mut slot = child_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if stop.load(Ordering::Relaxed) {
+                drop(stdout);
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            *slot = Some(child);
+        }
 
         let frame_bytes = 4 * channels as usize;
         let max_buffered = (sample_rate as usize * channels as usize * 2).max(frame_bytes);
@@ -378,8 +404,10 @@ fn spawn_decoder(
                 continue;
             }
             let samples: Vec<f32> = pending[..usable]
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect();
             pending.drain(..usable);
 
@@ -403,7 +431,11 @@ fn spawn_decoder(
             }
         }
 
-        if let Some(mut child) = child_slot.lock().expect("audio child poisoned").take() {
+        // Drop the pipe read end and kill ffmpeg before waiting so a racing
+        // shutdown can never block forever waiting for a full-pipe writer.
+        drop(stdout);
+        if let Some(mut child) = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = child.kill();
             let _ = child.wait();
         }
     })
@@ -448,18 +480,21 @@ where
         .build_output_stream(
             *config,
             move |data: &mut [T], _info| {
-                let mut shared = shared.lock().expect("audio monitor poisoned");
-                if shared.samples.len() >= data.len() {
-                    for sample in data.iter_mut() {
-                        let value = shared.samples.pop_front().expect("length checked");
-                        *sample = T::from_sample(value);
-                    }
-                    shared.played += data.len() as u64;
-                } else {
+                let Ok(mut shared) = shared.lock() else {
                     for sample in data.iter_mut() {
                         *sample = T::EQUILIBRIUM;
                     }
+                    return;
+                };
+                let available = shared.samples.len().min(data.len());
+                for sample in &mut data[..available] {
+                    let value = shared.samples.pop_front().expect("length checked");
+                    *sample = T::from_sample(value);
                 }
+                for sample in &mut data[available..] {
+                    *sample = T::EQUILIBRIUM;
+                }
+                shared.played += available as u64;
             },
             move |error| {
                 if let Ok(mut shared) = error_slot.lock() {
@@ -523,7 +558,7 @@ fn choose_config(device: &cpal::Device) -> Result<SupportedStreamConfig> {
                 } else {
                     2
                 };
-                let rank = format_rank + channel_rank;
+                let rank = channel_rank * 10 + format_rank;
                 let candidate = range.with_sample_rate(48_000);
                 if best
                     .as_ref()
@@ -583,8 +618,9 @@ where
         .build_input_stream(
             *config,
             move |data: &[T], _info| {
-                let mut buffer = buffer.lock().expect("microphone buffer poisoned");
-                buffer.extend(data.iter().map(|sample| f32::from_sample(*sample)));
+                if let Ok(mut buffer) = buffer.lock() {
+                    buffer.extend(data.iter().map(|sample| f32::from_sample(*sample)));
+                }
             },
             move |error| {
                 if let Ok(mut slot) = error_slot.lock() {
@@ -619,7 +655,8 @@ fn write_wav(path: &Path, sample_rate: u32, channels: u16, samples: &[f32]) -> R
         let mut writer = hound::WavWriter::new(buffered, spec)
             .with_context(|| format!("could not write {}", path.display()))?;
         for sample in samples {
-            let value = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+            let finite = if sample.is_finite() { *sample } else { 0.0 };
+            let value = (finite.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
             writer
                 .write_sample(value)
                 .context("write microphone sample")?;
@@ -637,11 +674,18 @@ fn rms_dbfs(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return -120.0;
     }
-    let sum = samples
-        .iter()
-        .map(|sample| (*sample as f64) * (*sample as f64))
-        .sum::<f64>();
-    let rms = (sum / samples.len() as f64).sqrt() as f32;
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for sample in samples {
+        if sample.is_finite() {
+            sum += (*sample as f64) * (*sample as f64);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return -120.0;
+    }
+    let rms = (sum / count as f64).sqrt() as f32;
     amplitude_dbfs(rms)
 }
 
@@ -673,6 +717,68 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(entries.len(), 1, "temporary file left behind: {entries:?}");
+    }
+
+    #[test]
+    fn rms_dbfs_handles_nan_samples_without_poisoning() {
+        let samples = [0.5_f32, f32::NAN, -0.5_f32, f32::INFINITY];
+        let rms = rms_dbfs(&samples);
+        assert!(rms.is_finite(), "rms_dbfs poisoned by NaN/Inf: {rms}");
+    }
+
+    #[test]
+    fn decoder_shutdown_never_deadlocks_on_immediate_stop() {
+        let dir = tempfile::tempdir().expect("dir");
+        let tone = dir.path().join("tone.wav");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=4",
+                "-ac",
+                "2",
+            ])
+            .arg(&tone)
+            .status()
+            .expect("ffmpeg");
+        assert!(status.success());
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let tone_clone = tone.clone();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let shared = Arc::new(Mutex::new(MonitorShared::default()));
+                let stop = Arc::new(AtomicBool::new(false));
+                let child = Arc::new(Mutex::new(None));
+                let handle = spawn_decoder(
+                    Path::new("ffmpeg"),
+                    &tone_clone,
+                    0.0,
+                    48_000,
+                    2,
+                    Arc::clone(&shared),
+                    Arc::clone(&stop),
+                    Arc::clone(&child),
+                );
+                // Immediately simulate AudioMonitor::shutdown() racing spawn_decoder.
+                stop.store(true, Ordering::Relaxed);
+                if let Some(mut c) = child.lock().unwrap().take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                let _ = handle.join();
+            }
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "spawn_decoder deadlocked on immediate shutdown"
+        );
     }
 
     /// Hardware gate: exercises the real default output device. Kept ignored so

@@ -44,7 +44,7 @@ pub fn probe_asset(
         .to_string();
     let stored = match project_dir {
         Some(directory) => stored_media_path(directory, &absolute),
-        None => absolute.to_string_lossy().replace('\\', "/"),
+        None => absolute.to_string_lossy().into_owned(),
     };
 
     Ok(MediaAsset {
@@ -75,9 +75,31 @@ pub fn relink_media(
     new_path: &Path,
 ) -> Result<ProbeInfo> {
     let info = tools.probe(new_path)?;
+    if info.kind != MediaKind::Image && info.duration <= 0.05 {
+        bail!(
+            "{} has no usable duration (probed {:.3}s)",
+            new_path.display(),
+            info.duration
+        );
+    }
     let canonical = std::fs::canonicalize(new_path)
         .with_context(|| format!("could not resolve relink path {}", new_path.display()))?;
     let stored = stored_media_path(project_dir, &canonical);
+
+    let new_is_audio = info.kind == MediaKind::Audio;
+    for track in &project.tracks {
+        let used_here = track
+            .clips
+            .iter()
+            .any(|clip| clip.media_id.as_deref() == Some(media_id));
+        if used_here && new_is_audio == track.kind.is_visual() {
+            bail!(
+                "cannot relink to a {} file because this asset is placed on the {} track",
+                info.kind.label(),
+                track.name
+            );
+        }
+    }
 
     let Some(asset) = project.media.iter_mut().find(|asset| asset.id == media_id) else {
         bail!("unknown media id {media_id}");
@@ -89,8 +111,37 @@ pub fn relink_media(
     asset.width = info.width;
     asset.height = info.height;
     asset.has_audio = info.has_audio;
-    asset.sample_rate = info.sample_rate;
+    asset.sample_rate = info.sample_rate.or(if info.kind == MediaKind::Audio {
+        Some(SAMPLE_RATE)
+    } else {
+        None
+    });
     asset.channels = info.channels;
+
+    // Keep referencing clips inside the replacement file's duration.
+    if info.kind != MediaKind::Image && info.duration > 0.05 {
+        let mut touched_primary = false;
+        for track in &mut project.tracks {
+            for clip in &mut track.clips {
+                if clip.media_id.as_deref() != Some(media_id) {
+                    continue;
+                }
+                if clip.out_point > info.duration || clip.in_point >= info.duration {
+                    clip.in_point = clip.in_point.clamp(0.0, (info.duration - 0.05).max(0.0));
+                    clip.out_point = clip
+                        .out_point
+                        .min(info.duration)
+                        .max((clip.in_point + 0.05).min(info.duration));
+                    if track.kind == crate::model::TrackKind::Video {
+                        touched_primary = true;
+                    }
+                }
+            }
+        }
+        if touched_primary {
+            crate::edit::reflow_primary_ordered(project);
+        }
+    }
     Ok(info)
 }
 

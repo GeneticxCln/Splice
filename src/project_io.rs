@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,9 +8,13 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::model::{
-    PROJECT_EXTENSION, PROJECT_FORMAT, PROJECT_VERSION, Project, TrackKind, resolve_media_path,
-    stored_media_path,
+    MediaKind, PROJECT_EXTENSION, PROJECT_FORMAT, PROJECT_VERSION, Project, TrackKind,
+    resolve_media_path, stored_media_path,
 };
+
+/// Upper bound on a `.splice` file read into memory to guard against OOM on
+/// malformed or hostile inputs.
+const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ProjectError {
@@ -34,6 +39,16 @@ pub struct LoadedProject {
 pub fn load_project(path: &Path) -> Result<LoadedProject> {
     ensure_extension(path)?;
     let absolute = absolute_path(path)?;
+    let meta = fs::metadata(&absolute)
+        .with_context(|| format!("could not inspect project {}", absolute.display()))?;
+    if meta.len() > MAX_PROJECT_BYTES {
+        bail!(
+            "project {} is too large ({} bytes, limit {} bytes)",
+            absolute.display(),
+            meta.len(),
+            MAX_PROJECT_BYTES
+        );
+    }
     let bytes = fs::read(&absolute)
         .with_context(|| format!("could not read project {}", absolute.display()))?;
     let text = String::from_utf8(bytes)
@@ -106,24 +121,44 @@ pub fn save_project(
     current_project_dir: Option<&Path>,
 ) -> Result<()> {
     ensure_extension(path)?;
-    let destination = absolute_path(path)?;
+    let raw_destination = absolute_path(path)?;
+    // If saving over an existing symlink, write through to its target so the
+    // symlink itself is preserved instead of being replaced with a regular file.
+    let destination = if raw_destination
+        .symlink_metadata()
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::canonicalize(&raw_destination).unwrap_or(raw_destination)
+    } else {
+        raw_destination
+    };
     let directory = destination
         .parent()
         .ok_or_else(|| anyhow::anyhow!("project path has no parent directory"))?;
     fs::create_dir_all(directory)
         .with_context(|| format!("could not create {}", directory.display()))?;
 
-    project.format = PROJECT_FORMAT.to_string();
-    project.version = PROJECT_VERSION;
-    validate_project(project)?;
-    normalize_paths(project, current_project_dir, directory);
+    let mut staged = project.clone();
+    staged.format = PROJECT_FORMAT.to_string();
+    staged.version = PROJECT_VERSION;
+    validate_project(&staged)?;
+    normalize_paths(&mut staged, current_project_dir, directory);
 
-    let serialized = serde_json::to_string_pretty(project).context("serialize project")?;
+    let serialized = serde_json::to_string_pretty(&staged).context("serialize project")?;
+
+    // Preserve existing permissions on overwrite rather than narrowing to 0600.
+    let existing_perms = fs::metadata(&destination)
+        .ok()
+        .map(|meta| meta.permissions());
 
     // Same-directory temp file + fsync + atomic rename. A crash can leave the
     // previous project intact, but never a truncated project.
     let mut temp = tempfile::NamedTempFile::new_in(directory)
         .with_context(|| format!("could not create temp file in {}", directory.display()))?;
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(temp.path(), perms);
+    }
     temp.write_all(serialized.as_bytes())
         .context("write temporary project")?;
     temp.write_all(b"\n").context("write project newline")?;
@@ -134,6 +169,7 @@ pub fn save_project(
     if let Ok(dir) = fs::File::open(directory) {
         let _ = dir.sync_all();
     }
+    *project = staged;
     Ok(())
 }
 
@@ -164,9 +200,9 @@ fn validate_project(project: &Project) -> Result<()> {
     if project.settings.width == 0 || project.settings.height == 0 {
         return Err(ProjectError::Invalid("project resolution must be non-zero".into()).into());
     }
-    let mut ids = std::collections::HashSet::new();
+    let mut media_kinds: HashMap<&str, MediaKind> = HashMap::new();
     for asset in &project.media {
-        if !ids.insert(asset.id.clone()) {
+        if media_kinds.insert(asset.id.as_str(), asset.kind).is_some() {
             return Err(ProjectError::Invalid(format!("duplicate media id {}", asset.id)).into());
         }
         if asset.path.trim().is_empty() {
@@ -174,27 +210,61 @@ fn validate_project(project: &Project) -> Result<()> {
                 ProjectError::Invalid(format!("media {} has an empty path", asset.id)).into(),
             );
         }
+        if !asset.duration.is_finite() || asset.duration < 0.0 {
+            return Err(ProjectError::Invalid(format!(
+                "media {} has an invalid duration",
+                asset.id
+            ))
+            .into());
+        }
     }
+    let mut track_ids: HashSet<&str> = HashSet::new();
+    let mut clip_ids: HashSet<&str> = HashSet::new();
+    let mut video_tracks = 0usize;
     for track in &project.tracks {
+        if !track_ids.insert(track.id.as_str()) {
+            return Err(ProjectError::Invalid(format!("duplicate track id {}", track.id)).into());
+        }
+        if track.kind == TrackKind::Video {
+            video_tracks += 1;
+            if video_tracks > 1 {
+                return Err(ProjectError::Invalid(
+                    "project may contain at most one primary video track".into(),
+                )
+                .into());
+            }
+        }
         for clip in &track.clips {
-            if clip.duration() <= 0.0 || !clip.duration().is_finite() {
+            if !clip_ids.insert(clip.id.as_str()) {
+                return Err(ProjectError::Invalid(format!("duplicate clip id {}", clip.id)).into());
+            }
+            if !clip.in_point.is_finite()
+                || clip.in_point < 0.0
+                || !clip.out_point.is_finite()
+                || clip.out_point <= clip.in_point
+                || !clip.duration().is_finite()
+                || clip.duration() <= 0.0
+            {
                 return Err(ProjectError::Invalid(format!(
-                    "clip {} has a non-positive duration",
+                    "clip {} has invalid in/out bounds",
                     clip.id
                 ))
                 .into());
             }
-            if !clip.start.is_finite() || clip.start < 0.0 {
+            if !clip.start.is_finite()
+                || clip.start < 0.0
+                || !(clip.start + clip.duration()).is_finite()
+            {
                 return Err(ProjectError::Invalid(format!(
                     "clip {} has an invalid timeline start",
                     clip.id
                 ))
                 .into());
             }
-            if track.kind == TrackKind::Video && clip.title.is_some() {
+            if clip.title.is_some() && track.kind != TrackKind::Overlay {
                 return Err(ProjectError::Invalid(format!(
-                    "clip {} is a title on the primary video track; titles belong on the Overlay track",
-                    clip.id
+                    "clip {} is a title on a {:?} track; titles belong on the Overlay track",
+                    clip.id, track.kind
                 ))
                 .into());
             }
@@ -205,14 +275,99 @@ fn validate_project(project: &Project) -> Result<()> {
                 ))
                 .into());
             }
-            if let Some(placement) = &clip.placement {
-                if !placement.is_valid() {
+            if clip.media_id.is_some() && clip.title.is_some() {
+                return Err(ProjectError::Invalid(format!(
+                    "clip {} cannot be both a media clip and a title",
+                    clip.id
+                ))
+                .into());
+            }
+            if let Some(media_id) = clip.media_id.as_deref() {
+                let Some(kind) = media_kinds.get(media_id).copied() else {
                     return Err(ProjectError::Invalid(format!(
-                        "clip {} has an invalid overlay placement",
+                        "clip {} references unknown media id {}",
+                        clip.id, media_id
+                    ))
+                    .into());
+                };
+                let is_audio = kind == MediaKind::Audio;
+                if is_audio == track.kind.is_visual() {
+                    return Err(ProjectError::Invalid(format!(
+                        "clip {} has {:?} media on a {:?} track",
+                        clip.id, kind, track.kind
+                    ))
+                    .into());
+                }
+            }
+            if !clip.audio.volume.is_finite()
+                || clip.audio.volume < 0.0
+                || !clip.audio.fade_in.is_finite()
+                || clip.audio.fade_in < 0.0
+                || !clip.audio.fade_out.is_finite()
+                || clip.audio.fade_out < 0.0
+            {
+                return Err(ProjectError::Invalid(format!(
+                    "clip {} has invalid audio parameters",
+                    clip.id
+                ))
+                .into());
+            }
+            if let Some(transition) = &clip.transition
+                && (!transition.duration.is_finite() || transition.duration < 0.0)
+            {
+                return Err(ProjectError::Invalid(format!(
+                    "clip {} has an invalid transition duration",
+                    clip.id
+                ))
+                .into());
+            }
+            for effect in &clip.effects {
+                for (key, value) in &effect.params {
+                    if !value.is_finite() {
+                        return Err(ProjectError::Invalid(format!(
+                            "clip {} effect {} parameter {} is not finite",
+                            clip.id, effect.id, key
+                        ))
+                        .into());
+                    }
+                }
+            }
+            if let Some(title) = &clip.title {
+                if !title.size.is_finite()
+                    || title.size <= 0.0
+                    || !title.background_opacity.is_finite()
+                    || !title.position_x.is_finite()
+                    || !title.position_y.is_finite()
+                {
+                    return Err(ProjectError::Invalid(format!(
+                        "clip {} has invalid title properties",
                         clip.id
                     ))
                     .into());
                 }
+                if let Some(motion) = &title.motion
+                    && (!motion.in_duration.is_finite()
+                        || motion.in_duration < 0.0
+                        || !motion.out_duration.is_finite()
+                        || motion.out_duration < 0.0
+                        || !motion.distance.is_finite()
+                        || motion.distance < 0.0)
+                {
+                    return Err(ProjectError::Invalid(format!(
+                        "clip {} has invalid title motion parameters",
+                        clip.id
+                    ))
+                    .into());
+                }
+            }
+            if let Some(placement) = &clip.placement
+                && !placement.is_valid()
+            {
+                return Err(ProjectError::Invalid(format!(
+                    "clip {} has an invalid overlay placement",
+                    clip.id
+                ))
+                .into());
             }
             if !clip.motion.origin.is_finite() || clip.motion.origin < 0.0 {
                 return Err(ProjectError::Invalid(format!(
@@ -306,4 +461,155 @@ pub fn project_envelope(project: &Project) -> Value {
         "format": project.format,
         "version": project.version,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        AudioParams, Clip, ClipMotion, MediaAsset, MediaKind, Title, Track, default_clip_for,
+    };
+
+    #[test]
+    fn validate_rejects_non_finite_floats_duplicate_ids_and_dangling_media() {
+        let mut project = Project::new("test");
+        let asset = MediaAsset {
+            id: "m1".into(),
+            name: "a".into(),
+            path: "a.mp4".into(),
+            kind: MediaKind::Video,
+            duration: f64::NAN,
+            width: Some(640),
+            height: Some(360),
+            has_audio: false,
+            sample_rate: None,
+            channels: None,
+        };
+        project.media.push(asset);
+        assert!(
+            validate_project(&project).is_err(),
+            "NaN media duration must be rejected"
+        );
+
+        project.media[0].duration = 5.0;
+        let mut c1 = default_clip_for(&project.media[0], 0.0);
+        c1.id = "dup".into();
+        let mut c2 = default_clip_for(&project.media[0], 5.0);
+        c2.id = "dup".into();
+        project.primary_video_track_mut().unwrap().clips = vec![c1, c2];
+        assert!(
+            validate_project(&project).is_err(),
+            "duplicate clip id must be rejected"
+        );
+
+        project.primary_video_track_mut().unwrap().clips.pop();
+        project.primary_video_track_mut().unwrap().clips[0].media_id = Some("missing".into());
+        assert!(
+            validate_project(&project).is_err(),
+            "dangling media_id must be rejected"
+        );
+
+        project.primary_video_track_mut().unwrap().clips[0].media_id = Some("m1".into());
+        project.primary_video_track_mut().unwrap().clips[0].in_point = -2.0;
+        assert!(
+            validate_project(&project).is_err(),
+            "negative in_point must be rejected"
+        );
+
+        project.primary_video_track_mut().unwrap().clips[0].in_point = 0.0;
+        project.primary_video_track_mut().unwrap().clips[0].title = Some(Title::opening("Both"));
+        assert!(
+            validate_project(&project).is_err(),
+            "clip with both media_id and title must be rejected"
+        );
+
+        // Multiple primary video tracks must be rejected.
+        let mut multi = Project::new("multi");
+        multi.tracks.push(Track {
+            id: "track-video-2".into(),
+            name: "Video 2".into(),
+            kind: TrackKind::Video,
+            muted: false,
+            clips: Vec::new(),
+        });
+        assert!(validate_project(&multi).is_err());
+
+        // Audio clip on video track must be rejected.
+        let mut mismatch = Project::new("mismatch");
+        let audio = MediaAsset {
+            id: "a1".into(),
+            name: "a".into(),
+            path: "a.wav".into(),
+            kind: MediaKind::Audio,
+            duration: 3.0,
+            width: None,
+            height: None,
+            has_audio: true,
+            sample_rate: Some(48_000),
+            channels: Some(2),
+        };
+        mismatch.media.push(audio.clone());
+        mismatch
+            .primary_video_track_mut()
+            .unwrap()
+            .clips
+            .push(Clip {
+                id: "c-aud".into(),
+                name: "a".into(),
+                media_id: Some("a1".into()),
+                start: 0.0,
+                in_point: 0.0,
+                out_point: 2.0,
+                effects: Vec::new(),
+                transition: None,
+                audio: AudioParams::default(),
+                title: None,
+                motion: ClipMotion::default(),
+                placement: None,
+            });
+        assert!(validate_project(&mismatch).is_err());
+    }
+
+    #[test]
+    fn failed_save_as_does_not_corrupt_in_memory_media_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut project = Project::new("safe");
+        project.media.push(MediaAsset {
+            id: "m1".into(),
+            name: "a".into(),
+            path: "sub/a.mp4".into(),
+            kind: MediaKind::Video,
+            duration: 2.0,
+            width: Some(640),
+            height: Some(360),
+            has_audio: false,
+            sample_rate: None,
+            channels: None,
+        });
+        // Make `sub` read-only so NamedTempFile::new_in fails.
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = save_project(&sub.join("copy.splice"), &mut project, Some(dir.path()));
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(res.is_err());
+        assert_eq!(
+            project.media[0].path, "sub/a.mp4",
+            "failed save_project must not mutate in-memory media paths"
+        );
+    }
+
+    #[test]
+    fn stored_media_path_preserves_backslashes_and_resolves_symlinked_project_dir() {
+        let dir = tempfile::tempdir().expect("dir");
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let media = real.join(r"clip\1.mp4");
+        std::fs::write(&media, b"x").unwrap();
+        let stored = stored_media_path(&link, &std::fs::canonicalize(&media).unwrap());
+        assert_eq!(stored, r"clip\1.mp4");
+    }
 }

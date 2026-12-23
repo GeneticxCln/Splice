@@ -607,3 +607,224 @@ fn overlay_without_placement_still_fills_the_canvas() {
     let frame = rgb_at(&output, 1.5, &[(10, 10), (427, 240), (840, 470)]);
     assert!(frame.iter().all(|pixel| is_blue(*pixel)), "{frame:?}");
 }
+
+#[test]
+fn invert_effect_inverts_black_to_bright_pixels() {
+    let dir = TempDir::new().unwrap();
+    let tools = Toolchain::detect().unwrap();
+    let black = solid_still(dir.path(), "black.png", "0x000000");
+
+    let mut project = Project::new("Invert Check");
+    let asset = import_media(&mut project, Some(dir.path()), &tools, &black).unwrap();
+    let mut clip = default_clip_for(&asset, 0.0);
+    clip.out_point = 1.0;
+    clip.effects
+        .push(splice::catalog::make_effect(splice::model::EffectKind::Invert).unwrap());
+    project.primary_video_track_mut().unwrap().clips.push(clip);
+
+    let output = dir.path().join("inverted.mp4");
+    export_project(&project, dir.path(), &tools, ExportPreset::P480p, &output).unwrap();
+    let center = rgb_at(&output, 0.5, &[(427, 240)])[0];
+    assert!(
+        center[0] > 200 && center[1] > 200 && center[2] > 200,
+        "inverting pure black must produce bright white, got {center:?}"
+    );
+}
+
+#[test]
+fn transparent_png_overlay_preserves_alpha_over_primary_video() {
+    let dir = TempDir::new().unwrap();
+    let tools = Toolchain::detect().unwrap();
+    let red = solid_still(dir.path(), "red.png", "0xff0000");
+    // Build a 640x360 PNG where the left half is opaque blue and the right half
+    // is 100% transparent.
+    let overlay_png = dir.path().join("100%half:alpha.png");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x0000ff@1.0:s=320x360:d=0.1,format=rgba",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x000000@0.0:s=320x360:d=0.1,format=rgba",
+            "-filter_complex",
+            "[0:v][1:v]hstack=inputs=2[out]",
+            "-map",
+            "[out]",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&overlay_png)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let mut project = Project::new("Alpha Overlay");
+    let base = import_media(&mut project, Some(dir.path()), &tools, &red).unwrap();
+    let top = import_media(&mut project, Some(dir.path()), &tools, &overlay_png).unwrap();
+    let mut base_clip = default_clip_for(&base, 0.0);
+    base_clip.out_point = 1.5;
+    project
+        .primary_video_track_mut()
+        .unwrap()
+        .clips
+        .push(base_clip);
+    let mut ov_clip = default_clip_for(&top, 0.0);
+    ov_clip.out_point = 1.5;
+    project.overlay_track_mut().unwrap().clips.push(ov_clip);
+
+    let output = dir.path().join("alpha.mp4");
+    export_project(&project, dir.path(), &tools, ExportPreset::P480p, &output).unwrap();
+    let samples = rgb_at(&output, 0.7, &[(200, 240), (650, 240)]);
+    assert!(
+        is_blue(samples[0]),
+        "left opaque half must be blue: {:?}",
+        samples[0]
+    );
+    assert!(
+        is_red(samples[1]),
+        "right transparent half must show red primary video underneath: {:?}",
+        samples[1]
+    );
+}
+
+#[test]
+fn xfade_preserves_second_clip_when_first_video_is_shorter_than_audio() {
+    let dir = TempDir::new().unwrap();
+    let tools = Toolchain::detect().unwrap();
+    let short_vid = dir.path().join("short_vid.mp4");
+    // Video stream is 1.5s while audio stream is 2.0s (common in phone/OBS MP4s).
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xff0000:s=320x180:r=30:d=1.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&short_vid)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let blue = solid_still(dir.path(), "blue.png", "0x0000ff");
+
+    let mut project = Project::new("Short Video Xfade");
+    let a1 = import_media(&mut project, Some(dir.path()), &tools, &short_vid).unwrap();
+    let a2 = import_media(&mut project, Some(dir.path()), &tools, &blue).unwrap();
+    let mut c1 = default_clip_for(&a1, 0.0);
+    // Force out_point slightly past the 1.5s video stream (simulating container duration).
+    c1.out_point = 1.7;
+    let mut c2 = default_clip_for(&a2, 0.0);
+    c2.out_point = 2.0;
+    c2.transition = Some(splice::model::Transition {
+        kind: splice::model::TransitionKind::Fade,
+        duration: 0.2,
+    });
+    project.primary_video_track_mut().unwrap().clips = vec![c1, c2];
+    splice::edit::reflow_primary_ordered(&mut project);
+
+    let output = dir.path().join("xfade_ok.mp4");
+    let report =
+        export_project(&project, dir.path(), &tools, ExportPreset::P480p, &output).unwrap();
+    assert!(report.duration >= 3.4, "duration={}", report.duration);
+    let late = rgb_at(&output, 2.8, &[(427, 240)])[0];
+    assert!(
+        is_blue(late),
+        "second clip must remain visible after xfade, got {late:?}"
+    );
+}
+
+#[test]
+fn audio_with_embedded_cover_art_probes_as_audio() {
+    let dir = TempDir::new().unwrap();
+    let tools = Toolchain::detect().unwrap();
+    let cover = solid_still(dir.path(), "cover.png", "0x224488");
+    let song = dir.path().join("song.mp3");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1.5",
+            "-i",
+        ])
+        .arg(&cover)
+        .args([
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c:a",
+            "libmp3lame",
+            "-c:v",
+            "png",
+            "-disposition:v",
+            "attached_pic",
+        ])
+        .arg(&song)
+        .status()
+        .unwrap();
+    if !status.success() {
+        // Skip only if libmp3lame is absent; try m4a instead.
+        let m4a = dir.path().join("song.m4a");
+        let st2 = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1.5",
+                "-i",
+            ])
+            .arg(&cover)
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "aac",
+                "-c:v",
+                "png",
+                "-disposition:v",
+                "attached_pic",
+            ])
+            .arg(&m4a)
+            .status()
+            .unwrap();
+        assert!(st2.success());
+        let info = tools.probe(&m4a).unwrap();
+        assert_eq!(info.kind, splice::model::MediaKind::Audio);
+        return;
+    }
+    let info = tools.probe(&song).unwrap();
+    assert_eq!(info.kind, splice::model::MediaKind::Audio);
+}

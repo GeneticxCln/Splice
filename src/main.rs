@@ -128,6 +128,7 @@ fn run_export(project_path: &Path, preset: ExportPreset, output: &Path) -> Resul
     let project_dir = loaded
         .path
         .parent()
+        .filter(|path| !path.as_os_str().is_empty())
         .map(|path| path.to_path_buf())
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 

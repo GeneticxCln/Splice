@@ -325,7 +325,7 @@ pub(super) fn motion_editor(
         *changed = true;
     }
     if motion.keyframes.is_empty() {
-        motion.origin = 0.0;
+        motion.reset_if_empty();
     }
 
     ui.horizontal(|ui| {
@@ -336,7 +336,7 @@ pub(super) fn motion_editor(
         }
         if !motion.keyframes.is_empty() && ui.button("Clear").clicked() {
             motion.keyframes.clear();
-            motion.origin = 0.0;
+            motion.reset_if_empty();
             *changed = true;
         }
     });
