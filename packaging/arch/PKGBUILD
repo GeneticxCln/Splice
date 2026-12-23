@@ -3,20 +3,19 @@
 # The release workflow publishes this file with the real checksum filled in.
 # Built from the source tarball attached to the GitHub release.
 pkgname=splice-editor
-pkgver=1.4.1
+pkgver=1.4.2
 pkgrel=1
 pkgdesc='Native Linux timeline video editor built on ffmpeg'
 arch=('x86_64')
 url='https://github.com/GeneticxCln/Splice'
 license=('MIT')
-depends=('ffmpeg' 'alsa-lib' 'libglvnd' 'fontconfig' 'gcc-libs' 'glibc')
+depends=('ffmpeg' 'alsa-lib' 'libglvnd' 'fontconfig' 'gcc-libs' 'glibc' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxkbcommon')
 makedepends=('cargo')
 optdepends=(
   'ttf-dejavu: default UI and title font'
   'zenity: native file chooser'
   'kdialog: native file chooser on KDE'
   'wayland: Wayland session support'
-  'libxkbcommon: keyboard handling'
 )
 source=("Splice-$pkgver.tar.gz::$url/releases/download/v$pkgver/Splice-$pkgver.tar.gz")
 sha256sums=('SKIP')

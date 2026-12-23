@@ -1,6 +1,6 @@
 [package]
 name = "splice"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2024"
 description = "Splice — a native Linux timeline video editor"
 license = "MIT"
@@ -45,8 +45,8 @@ four-track timeline, 58 transitions, 38 effects, animated titles, \
 picture-in-picture overlays, voiceover recording and 16:9 or 9:16 Shorts \
 export. It uses the system ffmpeg for media probing, previews and H.264/AAC \
 export."""
-depends = "ffmpeg, libasound2 | libasound2t64, libgl1"
-recommends = "fonts-dejavu-core, fontconfig, libwayland-client0, libxkbcommon0, zenity | kdialog"
+depends = "ffmpeg, libasound2 | libasound2t64, libgl1, libx11-6, libxcursor1, libxi6, libxrandr2, libxkbcommon0"
+recommends = "fonts-dejavu-core, fontconfig, libwayland-client0, zenity | kdialog"
 assets = [
     ["target/release/splice", "usr/bin/splice", "755"],
     ["packaging/splice.desktop", "usr/share/applications/splice.desktop", "644"],
@@ -75,4 +75,9 @@ assets = [
 [package.metadata.generate-rpm.requires]
 alsa-lib = "*"
 mesa-libGL = "*"
+libX11 = "*"
+libXcursor = "*"
+libXi = "*"
+libXrandr = "*"
+libxkbcommon = "*"
 
